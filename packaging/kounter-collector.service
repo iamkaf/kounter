@@ -1,0 +1,13 @@
+[Unit]
+Description=Kounter system monitor collector
+Documentation=https://github.com/iamkaf/kounter
+
+[Service]
+Type=dbus
+BusName=io.github.iamkaf.Kounter
+ExecStart=/usr/bin/kounter-collector
+Restart=on-failure
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

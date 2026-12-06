@@ -13,3 +13,11 @@ Read `BRIEF.md` first. It is the spec: architecture, data sources, budgets, desi
 - Measure before optimizing; record results in `docs/perf.md`.
 - The plasmoid stays pure QML (no compiled plugin).
 - Ask before anything that needs root, polkit, or changes system configuration.
+
+## Useful commands
+
+- `cargo run -p kounter-collector -- --dump`: take two samples and print everything the collector read.
+- `cargo run --release -p kounter-collector -- --measure 30`: the collector's own CPU use, without and with process scanning. Record results in `docs/perf.md`.
+- `cargo bench -p kounter-collector`: parser benchmarks on the fixtures, plus timings of live `/proc` reads.
+- Poke a running collector: `busctl --user call io.github.iamkaf.Kounter /io/github/iamkaf/Kounter io.github.iamkaf.Kounter Summary` (or `History su cpu 60`, `Processes ssu cpu "" 10`, …).
+- Processes are scanned only while a client calls `Processes()` (at least every 10 s); see `docs/perf.md` for why.

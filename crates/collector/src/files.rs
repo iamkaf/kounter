@@ -1,6 +1,8 @@
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// A system file opened once and re-read from offset 0 each tick, into a buffer that is kept
@@ -47,6 +49,73 @@ pub fn pread_all(file: &File, buf: &mut Vec<u8>) -> io::Result<usize> {
     }
 }
 
+/// `/proc` held open, listed with `getdents64` into a reused buffer. `std::fs::read_dir`
+/// reopens the directory and allocates for every entry, which on a busy desktop (~1000
+/// entries) cost more than reading the processes' stat files.
+#[derive(Debug)]
+pub struct ProcDir {
+    dir: File,
+    buf: Vec<u8>,
+}
+
+impl ProcDir {
+    pub fn open() -> io::Result<Self> {
+        let dir = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open("/proc")?;
+        Ok(Self {
+            dir,
+            buf: vec![0; 32 * 1024],
+        })
+    }
+
+    /// Replace the contents of `pids` with every PID in `/proc`.
+    pub fn pids(&mut self, pids: &mut Vec<u32>) -> io::Result<()> {
+        pids.clear();
+        let fd = self.dir.as_raw_fd();
+        // SAFETY: `fd` is a directory this struct owns.
+        if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        loop {
+            // SAFETY: the kernel writes at most `buf.len()` bytes into `buf`.
+            let n = unsafe {
+                libc::syscall(
+                    libc::SYS_getdents64,
+                    fd,
+                    self.buf.as_mut_ptr(),
+                    self.buf.len(),
+                )
+            };
+            let n = match usize::try_from(n) {
+                Ok(0) => return Ok(()),
+                Ok(n) => n,
+                Err(_) => return Err(io::Error::last_os_error()),
+            };
+            parse_dirents(&self.buf[..n], pids);
+        }
+    }
+}
+
+/// Records of `struct linux_dirent64`: d_ino (8 bytes), d_off (8), d_reclen (2), d_type (1),
+/// then the NUL-terminated name.
+fn parse_dirents(mut buf: &[u8], pids: &mut Vec<u32>) {
+    const NAME: usize = 19;
+    while buf.len() > NAME {
+        let reclen = usize::from(u16::from_ne_bytes([buf[16], buf[17]]));
+        if reclen <= NAME || reclen > buf.len() {
+            return;
+        }
+        let name = &buf[NAME..reclen];
+        let name = name.split(|&b| b == 0).next().unwrap_or(name);
+        if let Some(pid) = crate::parse::parse_u64(name).and_then(|n| u32::try_from(n).ok()) {
+            pids.push(pid);
+        }
+        buf = &buf[reclen..];
+    }
+}
+
 /// Read a whole file into `buf`, reusing its allocation.
 pub fn read_into(path: &str, buf: &mut Vec<u8>) -> io::Result<()> {
     buf.clear();
@@ -72,6 +141,32 @@ mod tests {
         }
         let after = parse::pid_stat(f.read().unwrap()).unwrap().cpu_ticks;
         assert!(after > before, "{before} -> {after}");
+    }
+
+    #[test]
+    fn lists_the_same_pids_as_read_dir() {
+        let mut dir = ProcDir::open().unwrap();
+        let mut pids = Vec::new();
+        dir.pids(&mut pids).unwrap();
+        // Listing twice exercises the rewind.
+        dir.pids(&mut pids).unwrap();
+        assert!(pids.contains(&std::process::id()));
+        assert!(pids.contains(&1));
+        let std_count = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+            })
+            .count();
+        // Processes come and go between the two listings.
+        assert!(
+            pids.len().abs_diff(std_count) < 20,
+            "{} vs {std_count}",
+            pids.len()
+        );
     }
 
     #[test]

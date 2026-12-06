@@ -100,6 +100,10 @@ fn serve(tick: Duration) -> zbus::Result<()> {
 
     let conn = zbus::block_on(
         zbus::connection::Builder::session()
+            // One collector per session: a second one fails here rather than taking the name
+            // and leaving the first sampling for nobody.
+            .allow_name_replacements(false)
+            .replace_existing_names(false)
             .name(BUS_NAME)
             .serve_at(OBJECT_PATH, Service::new(collector.clone()))
             .build(),
@@ -236,7 +240,13 @@ fn measure(tick: Duration, length: Duration) {
         let wall = started.elapsed().as_secs_f64();
         let pct = |d: Duration| d.as_secs_f64() * 100.0 / wall;
         let s = c.summary();
-        let get = |k| s.get(k).map(|v| format!("{}", **v)).unwrap_or_default();
+        // Variants print with their type ("uint32 812"); keep the number.
+        let get = |k| {
+            s.get(k)
+                .map(|v| format!("{}", **v))
+                .and_then(|v| v.rsplit(' ').next().map(str::to_owned))
+                .unwrap_or_default()
+        };
         println!(
             "{}: {ticks} samples over {wall:.0} s at {tick:?}, {} processes, {} threads\n  \
              cpu {:.3}% of one core (user {:.3}%, system {:.3}%)\n  \

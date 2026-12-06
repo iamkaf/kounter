@@ -1,4 +1,4 @@
-use crate::files::{SysFile, pread_all, read_into};
+use crate::files::{ProcDir, SysFile, pread_all, read_into};
 use crate::history::Ring;
 use crate::parse::{self, CpuTimes, MemInfo};
 use kounter_proto::{ProcessInfo, metric, sort, summary};
@@ -90,6 +90,9 @@ pub struct Collector {
     self_cpu: f64,
     self_rss: u64,
 
+    proc_dir: Option<ProcDir>,
+    /// PIDs listed this scan; kept to reuse the allocation.
+    pids: Vec<u32>,
     procs: HashMap<u32, Proc>,
     /// When a client last called `processes`.
     process_demand: Option<Instant>,
@@ -150,6 +153,8 @@ impl Collector {
             self_ticks: None,
             self_cpu: 0.0,
             self_rss: 0,
+            proc_dir: ProcDir::open().ok(),
+            pids: Vec::new(),
             procs: HashMap::new(),
             process_demand: None,
             last_proc_scan: None,
@@ -274,20 +279,20 @@ impl Collector {
         let dt = self.last_proc_scan.map(|t| now.duration_since(t));
         self.last_proc_scan = Some(now);
         self.generation += 1;
-        let Ok(dir) = std::fs::read_dir("/proc") else {
-            return;
-        };
+        let mut pids = std::mem::take(&mut self.pids);
+        if let Some(dir) = &mut self.proc_dir
+            && dir.pids(&mut pids).is_err()
+        {
+            pids.clear();
+        }
         let (mut processes, mut threads) = (0, 0);
-        for entry in dir.flatten() {
-            let pid = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.parse::<u32>().ok());
-            if let Some(n) = pid.and_then(|pid| self.sample_process(pid, dt)) {
+        for &pid in &pids {
+            if let Some(n) = self.sample_process(pid, dt) {
                 processes += 1;
                 threads += n;
             }
         }
+        self.pids = pids;
         let generation = self.generation;
         self.procs.retain(|_, p| p.seen == generation);
         self.process_count = processes;
