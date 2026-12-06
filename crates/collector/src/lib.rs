@@ -1,0 +1,8 @@
+//! The Kounter collector: the only part of Kounter that reads `/proc`, `/sys` and (later) NVML.
+//! It samples on a timer, keeps an hour of history, and serves it all on the session bus.
+
+pub mod files;
+pub mod history;
+pub mod parse;
+pub mod sampler;
+pub mod service;

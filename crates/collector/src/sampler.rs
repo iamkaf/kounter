@@ -1,0 +1,793 @@
+use crate::files::{SysFile, pread_all, read_into};
+use crate::history::Ring;
+use crate::parse::{self, CpuTimes, MemInfo};
+use kounter_proto::{ProcessInfo, metric, sort, summary};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::time::{Duration, Instant};
+use zbus::{OwnedVariant, Str};
+
+pub const HISTORY: Duration = Duration::from_secs(3600);
+pub const SPARKLINE: Duration = Duration::from_secs(60);
+pub const MIN_TICK: Duration = Duration::from_millis(250);
+pub const MAX_TICK: Duration = Duration::from_secs(5);
+/// Processes are only scanned while some client has asked for them this recently (or within
+/// three ticks, whichever is longer). Scanning is most of the collector's cost, and the panel
+/// widgets never need it.
+pub const PROCESS_DEMAND: Duration = Duration::from_secs(10);
+
+/// The longest name the kernel keeps in `comm`; longer names are cut to this.
+const COMM_MAX: usize = 15;
+
+/// What the collector remembers about one process between ticks.
+#[derive(Debug)]
+struct Proc {
+    /// With the PID, tells this process apart from a later one that reuses the PID.
+    start_time: u64,
+    /// Generation of the last tick that saw the process.
+    seen: u64,
+    ppid: u32,
+    uid: u32,
+    name: String,
+    cmdline: String,
+    kernel_thread: bool,
+    state: u8,
+    nice: i32,
+    threads: u32,
+    cpu_ticks: u64,
+    cpu: f64,
+    memory: u64,
+    rss: u64,
+    /// `/proc/[pid]/{stat,statm,io}`, kept open between ticks: re-reading an open file from
+    /// offset 0 costs a fraction of opening it again. Once the process exits, reads fail with
+    /// ESRCH, even if its PID has been reused.
+    stat: Option<File>,
+    statm: Option<File>,
+    io: Option<File>,
+    /// Bytes read and written at the last tick; `None` before the first read.
+    io_bytes: Option<(u64, u64)>,
+    /// `/proc/[pid]/io` is only readable for our own processes; stop trying once refused.
+    io_denied: bool,
+    disk: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownSort;
+
+pub struct Collector {
+    tick: Duration,
+    page_size: u64,
+    /// Jiffies per second (`USER_HZ`).
+    clk_tck: f64,
+    euid: u32,
+    cpu_model: Option<String>,
+
+    stat: Option<SysFile>,
+    meminfo: Option<SysFile>,
+    freq: Vec<SysFile>,
+    temp: Option<SysFile>,
+
+    total: CpuTimes,
+    prev_total: CpuTimes,
+    threads: Vec<CpuTimes>,
+    prev_threads: Vec<CpuTimes>,
+    last_sample: Option<Instant>,
+    seq: u64,
+
+    cpu: f64,
+    thread_load: Vec<f64>,
+    freq_avg_mhz: Option<f64>,
+    freq_max_mhz: Option<f64>,
+    temp_c: Option<f64>,
+    mem: MemInfo,
+
+    /// The collector's own `/proc/self/stat`, and what it said last tick.
+    self_stat: Option<SysFile>,
+    self_ticks: Option<u64>,
+    self_cpu: f64,
+    self_rss: u64,
+
+    procs: HashMap<u32, Proc>,
+    /// When a client last called `processes`.
+    process_demand: Option<Instant>,
+    /// When processes were last scanned; `None` while nobody wants them.
+    last_proc_scan: Option<Instant>,
+    generation: u64,
+    process_count: u32,
+    thread_count: u32,
+
+    hist_cpu: Ring,
+    hist_threads: Vec<Ring>,
+    hist_mem: Ring,
+    hist_swap: Ring,
+
+    /// Scratch space reused for every per-process path and file read.
+    path: String,
+    buf: Vec<u8>,
+}
+
+impl Collector {
+    pub fn new(tick: Duration) -> Self {
+        let tick = tick.clamp(MIN_TICK, MAX_TICK);
+        // SAFETY: sysconf has no preconditions.
+        let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+        let mut buf = Vec::with_capacity(4096);
+        let cpu_model = read_into("/proc/cpuinfo", &mut buf)
+            .ok()
+            .and_then(|()| parse::cpu_model(&buf).map(str::to_owned));
+        let capacity = samples_in(HISTORY, tick);
+        Self {
+            tick,
+            page_size,
+            // SAFETY: sysconf has no preconditions.
+            clk_tck: match unsafe { libc::sysconf(libc::_SC_CLK_TCK) } {
+                n if n > 0 => n as f64,
+                _ => 100.0,
+            },
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            euid: unsafe { libc::geteuid() },
+            cpu_model,
+            stat: SysFile::open("/proc/stat").ok(),
+            meminfo: SysFile::open("/proc/meminfo").ok(),
+            freq: open_cpufreq(),
+            temp: open_cpu_temp(),
+            total: CpuTimes::default(),
+            prev_total: CpuTimes::default(),
+            threads: Vec::new(),
+            prev_threads: Vec::new(),
+            last_sample: None,
+            seq: 0,
+            cpu: 0.0,
+            thread_load: Vec::new(),
+            freq_avg_mhz: None,
+            freq_max_mhz: None,
+            temp_c: None,
+            mem: MemInfo::default(),
+            self_stat: SysFile::open("/proc/self/stat").ok(),
+            self_ticks: None,
+            self_cpu: 0.0,
+            self_rss: 0,
+            procs: HashMap::new(),
+            process_demand: None,
+            last_proc_scan: None,
+            generation: 0,
+            process_count: 0,
+            thread_count: 0,
+            hist_cpu: Ring::new(capacity),
+            hist_threads: Vec::new(),
+            hist_mem: Ring::new(capacity),
+            hist_swap: Ring::new(capacity),
+            path: String::with_capacity(64),
+            buf,
+        }
+    }
+
+    pub fn tick(&self) -> Duration {
+        self.tick
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn sample(&mut self) {
+        let now = Instant::now();
+        let dt = self.last_sample.map(|t| now.duration_since(t));
+        self.sample_cpu();
+        self.sample_memory();
+        self.sample_sensors();
+        self.sample_self(dt);
+        if self.wants_processes(now) {
+            self.scan_processes(now);
+        } else if self.last_proc_scan.take().is_some() {
+            // Nobody has asked for a while: let go of the open files and the memory.
+            self.procs = HashMap::new();
+        }
+        // The first sample has nothing to take a difference from, so its loads mean nothing.
+        if dt.is_some() {
+            self.record_history();
+        }
+        self.last_sample = Some(now);
+        self.seq += 1;
+    }
+
+    fn sample_cpu(&mut self) {
+        self.prev_total = self.total;
+        self.prev_threads.clone_from(&self.threads);
+        let Some(stat) = &mut self.stat else { return };
+        let Ok(buf) = stat.read() else { return };
+        if parse::proc_stat(buf, &mut self.total, &mut self.threads).is_none() {
+            return;
+        }
+        self.cpu = self.total.load_since(&self.prev_total);
+        self.thread_load.resize(self.threads.len(), 0.0);
+        for (i, load) in self.thread_load.iter_mut().enumerate() {
+            let prev = self.prev_threads.get(i).copied().unwrap_or_default();
+            *load = self.threads[i].load_since(&prev);
+        }
+    }
+
+    fn sample_memory(&mut self) {
+        let Some(file) = &mut self.meminfo else {
+            return;
+        };
+        if let Some(m) = file.read().ok().and_then(parse::meminfo) {
+            self.mem = m;
+        }
+    }
+
+    fn sample_sensors(&mut self) {
+        let (mut sum, mut max, mut n) = (0u64, 0u64, 0u64);
+        for f in &mut self.freq {
+            if let Some(khz) = f.read().ok().and_then(parse::single_u64) {
+                sum += khz;
+                max = max.max(khz);
+                n += 1;
+            }
+        }
+        (self.freq_avg_mhz, self.freq_max_mhz) = if n > 0 {
+            (
+                Some(sum as f64 / n as f64 / 1000.0),
+                Some(max as f64 / 1000.0),
+            )
+        } else {
+            (None, None)
+        };
+        self.temp_c = self
+            .temp
+            .as_mut()
+            .and_then(|f| f.read().ok().and_then(parse::single_u64))
+            .map(|milli| milli as f64 / 1000.0);
+    }
+
+    /// Percent of the whole machine for `ticks` of CPU time used over `dt`.
+    fn ticks_to_percent(&self, dt: Duration) -> f64 {
+        let threads = self.thread_load.len().max(1) as f64;
+        100.0 / (dt.as_secs_f64() * self.clk_tck * threads)
+    }
+
+    fn sample_self(&mut self, dt: Option<Duration>) {
+        let scale = dt.map(|dt| self.ticks_to_percent(dt));
+        let Some(file) = &mut self.self_stat else {
+            return;
+        };
+        let Some(st) = file.read().ok().and_then(parse::pid_stat) else {
+            return;
+        };
+        if let (Some(prev), Some(scale)) = (self.self_ticks, scale) {
+            self.self_cpu = (st.cpu_ticks.saturating_sub(prev) as f64 * scale).min(100.0);
+        }
+        self.self_ticks = Some(st.cpu_ticks);
+        self.self_rss = st.rss_pages * self.page_size;
+    }
+
+    fn wants_processes(&self, now: Instant) -> bool {
+        let window = PROCESS_DEMAND.max(self.tick * 3);
+        self.process_demand
+            .is_some_and(|t| now.duration_since(t) < window)
+    }
+
+    fn scan_processes(&mut self, now: Instant) {
+        let dt = self.last_proc_scan.map(|t| now.duration_since(t));
+        self.last_proc_scan = Some(now);
+        self.generation += 1;
+        let Ok(dir) = std::fs::read_dir("/proc") else {
+            return;
+        };
+        let (mut processes, mut threads) = (0, 0);
+        for entry in dir.flatten() {
+            let pid = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok());
+            if let Some(n) = pid.and_then(|pid| self.sample_process(pid, dt)) {
+                processes += 1;
+                threads += n;
+            }
+        }
+        let generation = self.generation;
+        self.procs.retain(|_, p| p.seen == generation);
+        self.process_count = processes;
+        self.thread_count = threads;
+    }
+
+    /// Refresh one process. Returns its thread count, or `None` if it exited.
+    fn sample_process(&mut self, pid: u32, dt: Option<Duration>) -> Option<u32> {
+        // Re-read the stat file of the process we knew under this PID. If that fails, the
+        // process is gone and the PID may already belong to a new one, so open it afresh.
+        let held = match self.procs.get(&pid).and_then(|p| p.stat.as_ref()) {
+            Some(f) => pread_all(f, &mut self.buf).ok().filter(|&n| n > 0),
+            None => None,
+        };
+        let mut fresh = None;
+        let n = match held {
+            Some(n) => n,
+            None => {
+                set_path(&mut self.path, pid, "stat");
+                let f = File::open(&self.path).ok()?;
+                let n = pread_all(&f, &mut self.buf).ok()?;
+                fresh = Some(f);
+                n
+            }
+        };
+        let st = parse::pid_stat(&self.buf[..n])?;
+        let known = matches!(self.procs.get(&pid), Some(p) if p.start_time == st.start_time);
+        let comm = (!known).then(|| String::from_utf8_lossy(st.comm).into_owned());
+        let parse::PidStat {
+            state,
+            ppid,
+            flags,
+            cpu_ticks,
+            nice,
+            threads,
+            start_time,
+            rss_pages,
+            ..
+        } = st;
+        if let Some(comm) = comm {
+            let kernel_thread = flags & parse::PF_KTHREAD != 0;
+            let proc = self.new_proc(pid, comm, start_time, kernel_thread)?;
+            self.procs.insert(pid, proc);
+        }
+        let scale = dt
+            .filter(|dt| !dt.is_zero())
+            .map(|dt| self.ticks_to_percent(dt));
+        let p = self.procs.get_mut(&pid)?;
+        if fresh.is_some() {
+            p.stat = fresh;
+        }
+        p.seen = self.generation;
+        p.ppid = ppid;
+        p.state = state;
+        p.nice = nice;
+        p.threads = threads;
+        p.cpu = match scale {
+            Some(scale) if known => {
+                (cpu_ticks.saturating_sub(p.cpu_ticks) as f64 * scale).min(100.0)
+            }
+            _ => 0.0,
+        };
+        p.cpu_ticks = cpu_ticks;
+
+        // Kernel threads have no memory of their own, and their I/O is root's to read.
+        if p.kernel_thread {
+            return Some(threads);
+        }
+        // Most processes sit idle; while their resident size stays put, so does the rest.
+        if rss_pages * self.page_size != p.rss
+            && let Ok(n) = read_held(&mut p.statm, &mut self.path, pid, "statm", &mut self.buf)
+            && let Some((resident, shared)) = parse::statm(&self.buf[..n])
+        {
+            p.rss = resident * self.page_size;
+            p.memory = resident.saturating_sub(shared) * self.page_size;
+        }
+
+        if p.io_denied {
+            return Some(threads);
+        }
+        match read_held(&mut p.io, &mut self.path, pid, "io", &mut self.buf) {
+            Ok(n) => {
+                let now = parse::pid_io(&self.buf[..n]);
+                p.disk = match (p.io_bytes, now, dt) {
+                    (Some((r0, w0)), Some((r1, w1)), Some(dt)) if !dt.is_zero() => {
+                        (r1.saturating_sub(r0) + w1.saturating_sub(w0)) as f64 / dt.as_secs_f64()
+                    }
+                    _ => 0.0,
+                };
+                p.io_bytes = now;
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                p.io_denied = true;
+                p.disk = -1.0;
+            }
+            Err(_) => {}
+        }
+        Some(threads)
+    }
+
+    /// First sight of a process: read what doesn't change over its life.
+    fn new_proc(
+        &mut self,
+        pid: u32,
+        comm: String,
+        start_time: u64,
+        kernel_thread: bool,
+    ) -> Option<Proc> {
+        self.path.clear();
+        let _ = write!(self.path, "/proc/{pid}");
+        let uid = std::fs::metadata(&self.path).ok()?.uid();
+        let cmdline = if kernel_thread {
+            String::new()
+        } else {
+            set_path(&mut self.path, pid, "cmdline");
+            match read_into(&self.path, &mut self.buf) {
+                Ok(()) => cmdline_string(&self.buf),
+                Err(_) => String::new(),
+            }
+        };
+        Some(Proc {
+            start_time,
+            seen: 0,
+            ppid: 0,
+            uid,
+            name: display_name(comm, &cmdline),
+            cmdline,
+            kernel_thread,
+            state: b'?',
+            nice: 0,
+            threads: 0,
+            cpu_ticks: 0,
+            cpu: 0.0,
+            memory: 0,
+            rss: 0,
+            stat: None,
+            statm: None,
+            io: None,
+            io_bytes: None,
+            // Only our own processes' I/O counters are readable; don't knock on the others.
+            io_denied: kernel_thread || uid != self.euid,
+            disk: 0.0,
+        })
+    }
+
+    fn record_history(&mut self) {
+        let capacity = samples_in(HISTORY, self.tick);
+        self.hist_cpu.push(self.cpu);
+        if self.hist_threads.len() < self.thread_load.len() {
+            self.hist_threads
+                .resize(self.thread_load.len(), Ring::new(capacity));
+        }
+        for (ring, &load) in self.hist_threads.iter_mut().zip(&self.thread_load) {
+            ring.push(load);
+        }
+        self.hist_mem.push(percent(self.mem.used(), self.mem.total));
+        self.hist_swap
+            .push(percent(self.mem.swap_used(), self.mem.swap_total));
+    }
+
+    fn ring(&self, name: &str) -> Option<&Ring> {
+        match name {
+            metric::CPU => Some(&self.hist_cpu),
+            metric::MEMORY => Some(&self.hist_mem),
+            metric::SWAP => Some(&self.hist_swap),
+            _ => {
+                let index: usize = name.strip_prefix(metric::CPU_THREAD_PREFIX)?.parse().ok()?;
+                self.hist_threads.get(index)
+            }
+        }
+    }
+
+    /// Up to `seconds` of a metric, oldest first. `None` for an unknown metric.
+    pub fn history(&self, name: &str, seconds: u32) -> Option<Vec<f64>> {
+        let n = samples_in(Duration::from_secs(u64::from(seconds)), self.tick);
+        Some(self.ring(name)?.last(n).collect())
+    }
+
+    /// The last minute of a metric, averaged down to at most `points` values.
+    pub fn sparkline(&self, name: &str, points: u32) -> Option<Vec<f64>> {
+        let n = samples_in(SPARKLINE, self.tick);
+        Some(self.ring(name)?.downsample(n, points as usize))
+    }
+
+    pub fn thread_load(&self) -> &[f64] {
+        &self.thread_load
+    }
+
+    pub fn summary(&self) -> HashMap<String, OwnedVariant> {
+        let mut m = HashMap::with_capacity(20);
+        let mut put = |k: &str, v: OwnedVariant| {
+            m.insert(k.to_owned(), v);
+        };
+        put(summary::SEQ, self.seq.into());
+        put(summary::TICK_MS, millis(self.tick).into());
+        put(summary::CPU, self.cpu.into());
+        put(summary::CPU_THREADS, (self.thread_load.len() as u32).into());
+        if let Some(v) = self.freq_avg_mhz {
+            put(summary::CPU_FREQ_MHZ, v.into());
+        }
+        if let Some(v) = self.freq_max_mhz {
+            put(summary::CPU_FREQ_MAX_MHZ, v.into());
+        }
+        if let Some(v) = self.temp_c {
+            put(summary::CPU_TEMP, v.into());
+        }
+        if let Some(v) = &self.cpu_model {
+            put(summary::CPU_MODEL, Str::from(v.clone()).into());
+        }
+        put(summary::MEM_USED, self.mem.used().into());
+        put(summary::MEM_TOTAL, self.mem.total.into());
+        put(summary::SWAP_USED, self.mem.swap_used().into());
+        put(summary::SWAP_TOTAL, self.mem.swap_total.into());
+        if self.last_proc_scan.is_some() {
+            put(summary::PROCESSES, self.process_count.into());
+            put(summary::THREADS, self.thread_count.into());
+        }
+        put(summary::COLLECTOR_CPU, self.self_cpu.into());
+        put(summary::COLLECTOR_RSS, self.self_rss.into());
+        put(summary::HISTORY_SECONDS, (HISTORY.as_secs() as u32).into());
+        m
+    }
+
+    /// Processes as of the last scan. Calling this keeps the scans going; the first call after
+    /// a quiet spell scans right away, but has no earlier scan to measure CPU use against, so
+    /// it reports 0% CPU until the next tick.
+    pub fn processes(
+        &mut self,
+        sort_by: &str,
+        filter: &str,
+        limit: u32,
+    ) -> Result<Vec<ProcessInfo>, UnknownSort> {
+        let now = Instant::now();
+        self.process_demand = Some(now);
+        if self.last_proc_scan.is_none() {
+            self.scan_processes(now);
+        }
+        let mut rows: Vec<(&u32, &Proc)> = self
+            .procs
+            .iter()
+            .filter(|(_, p)| {
+                filter.is_empty()
+                    || contains_ignore_case(&p.name, filter)
+                    || contains_ignore_case(&p.cmdline, filter)
+            })
+            .collect();
+        let desc = |a: f64, b: f64| b.total_cmp(&a);
+        match sort_by {
+            sort::CPU | "" => rows.sort_by(|a, b| desc(a.1.cpu, b.1.cpu).then(a.0.cmp(b.0))),
+            sort::MEMORY => rows.sort_by(|a, b| b.1.memory.cmp(&a.1.memory).then(a.0.cmp(b.0))),
+            sort::DISK => rows.sort_by(|a, b| desc(a.1.disk, b.1.disk).then(a.0.cmp(b.0))),
+            sort::THREADS => rows.sort_by(|a, b| b.1.threads.cmp(&a.1.threads).then(a.0.cmp(b.0))),
+            // Nothing measures GPU use yet, so every process ties.
+            sort::GPU | sort::PID => rows.sort_by_key(|r| *r.0),
+            sort::NAME => {
+                rows.sort_by(|a, b| cmp_ignore_case(&a.1.name, &b.1.name).then(a.0.cmp(b.0)))
+            }
+            _ => return Err(UnknownSort),
+        }
+        if limit > 0 {
+            rows.truncate(limit as usize);
+        }
+        Ok(rows
+            .into_iter()
+            .map(|(&pid, p)| ProcessInfo {
+                pid,
+                ppid: p.ppid,
+                uid: p.uid,
+                name: p.name.clone(),
+                state: p.state,
+                cpu: p.cpu,
+                memory: p.memory,
+                gpu: -1.0,
+                disk: if p.io_denied { -1.0 } else { p.disk },
+                threads: p.threads,
+            })
+            .collect())
+    }
+
+    /// For `--dump`: a short description of each sensor that was found.
+    pub fn describe(&self) -> String {
+        format!(
+            "cpu: {} threads, model {:?}, cpufreq files {}, temperature sensor {}",
+            self.thread_load.len(),
+            self.cpu_model.as_deref().unwrap_or("unknown"),
+            self.freq.len(),
+            if self.temp.is_some() {
+                "found"
+            } else {
+                "not found"
+            },
+        )
+    }
+}
+
+fn set_path(path: &mut String, pid: u32, file: &str) {
+    path.clear();
+    let _ = write!(path, "/proc/{pid}/{file}");
+}
+
+/// Read a per-process file through the open handle in `slot`, opening it first if needed.
+/// A failed read closes the handle.
+fn read_held(
+    slot: &mut Option<File>,
+    path: &mut String,
+    pid: u32,
+    file: &str,
+    buf: &mut Vec<u8>,
+) -> io::Result<usize> {
+    if slot.is_none() {
+        set_path(path, pid, file);
+        *slot = Some(File::open(&*path)?);
+    }
+    let result = match slot {
+        Some(f) => pread_all(f, buf),
+        None => return Err(io::ErrorKind::NotFound.into()),
+    };
+    if result.is_err() {
+        *slot = None;
+    }
+    result
+}
+
+/// Number of ticks in `d`, at least one.
+fn samples_in(d: Duration, tick: Duration) -> usize {
+    let n = d.as_millis().div_ceil(tick.as_millis().max(1));
+    usize::try_from(n).unwrap_or(usize::MAX).max(1)
+}
+
+fn millis(d: Duration) -> u32 {
+    u32::try_from(d.as_millis()).unwrap_or(u32::MAX)
+}
+
+fn percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / whole as f64
+    }
+}
+
+/// `/proc/[pid]/cmdline` separates arguments with NULs and usually ends in one.
+fn cmdline_string(buf: &[u8]) -> String {
+    let trimmed = buf.strip_suffix(b"\0").unwrap_or(buf);
+    String::from_utf8_lossy(trimmed).replace('\0', " ")
+}
+
+/// `comm` is cut to 15 bytes; when it was, recover the full name from the program path.
+fn display_name(comm: String, cmdline: &str) -> String {
+    if comm.len() < COMM_MAX {
+        return comm;
+    }
+    let argv0 = cmdline.split(' ').next().unwrap_or("");
+    let base = argv0.rsplit('/').next().unwrap_or(argv0);
+    if base.len() > comm.len() && base.starts_with(&comm) {
+        base.to_owned()
+    } else {
+        comm
+    }
+}
+
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    n.is_empty() || n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+/// One `scaling_cur_freq` file per hardware thread that has cpufreq.
+fn open_cpufreq() -> Vec<SysFile> {
+    let Ok(dir) = std::fs::read_dir("/sys/devices/system/cpu") else {
+        return Vec::new();
+    };
+    let mut files: Vec<(u32, SysFile)> = dir
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let index: u32 = name.to_str()?.strip_prefix("cpu")?.parse().ok()?;
+            let file = SysFile::open(e.path().join("cpufreq/scaling_cur_freq")).ok()?;
+            Some((index, file))
+        })
+        .collect();
+    files.sort_by_key(|(i, _)| *i);
+    files.into_iter().map(|(_, f)| f).collect()
+}
+
+/// The CPU package temperature input, found by driver name rather than hwmon index, which
+/// changes between boots.
+fn open_cpu_temp() -> Option<SysFile> {
+    // Driver name, then the labels to look for in order of preference.
+    const SENSORS: &[(&str, &[&str])] = &[
+        ("k10temp", &["Tdie", "Tctl"]),
+        ("zenpower", &["Tdie", "Tctl"]),
+        ("coretemp", &["Package id 0"]),
+    ];
+    let mut found: Option<(usize, std::path::PathBuf)> = None;
+    for hwmon in std::fs::read_dir("/sys/class/hwmon").ok()?.flatten() {
+        let dir = hwmon.path();
+        let Ok(name) = std::fs::read_to_string(dir.join("name")) else {
+            continue;
+        };
+        let Some((_, labels)) = SENSORS.iter().find(|(n, _)| *n == name.trim()) else {
+            continue;
+        };
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            let file = entry.file_name();
+            let Some(stem) = file.to_str().and_then(|f| f.strip_suffix("_label")) else {
+                continue;
+            };
+            let Ok(label) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Some(rank) = labels.iter().position(|l| *l == label.trim()) else {
+                continue;
+            };
+            if found.as_ref().is_none_or(|(best, _)| rank < *best) {
+                found = Some((rank, dir.join(format!("{stem}_input"))));
+            }
+        }
+    }
+    SysFile::open(found?.1).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(display_name("bash".into(), "/usr/bin/bash"), "bash");
+        assert_eq!(
+            display_name(
+                "gnome-shell-cal".into(),
+                "/usr/libexec/gnome-shell-calendar-server"
+            ),
+            "gnome-shell-calendar-server"
+        );
+        // A 15-byte name that wasn't cut stays as it is.
+        assert_eq!(
+            display_name(
+                "Isolated Web Co".into(),
+                "/usr/lib64/firefox/firefox -contentproc"
+            ),
+            "Isolated Web Co"
+        );
+        assert_eq!(
+            display_name("kworker/0:0-eve".into(), ""),
+            "kworker/0:0-eve"
+        );
+    }
+
+    #[test]
+    fn cmdline() {
+        assert_eq!(cmdline_string(b"/bin/sleep\x0010\x00"), "/bin/sleep 10");
+        assert_eq!(cmdline_string(b""), "");
+    }
+
+    #[test]
+    fn matching() {
+        assert!(contains_ignore_case("FireFox", "fox"));
+        assert!(contains_ignore_case("anything", ""));
+        assert!(!contains_ignore_case("fox", "firefox"));
+    }
+
+    #[test]
+    fn sample_counts() {
+        assert_eq!(samples_in(HISTORY, Duration::from_secs(1)), 3600);
+        assert_eq!(samples_in(SPARKLINE, Duration::from_millis(250)), 240);
+        assert_eq!(samples_in(SPARKLINE, Duration::from_secs(5)), 12);
+        assert_eq!(samples_in(Duration::ZERO, Duration::from_secs(1)), 1);
+    }
+
+    /// Runs against the live `/proc` of whatever machine runs the tests.
+    #[test]
+    fn samples_this_machine() {
+        let mut c = Collector::new(MIN_TICK);
+        c.sample();
+        assert!(!c.summary().contains_key(summary::PROCESSES));
+        // Asking for processes starts the scans.
+        assert!(!c.processes(sort::CPU, "", 0).unwrap().is_empty());
+        std::thread::sleep(MIN_TICK);
+        c.sample();
+        assert_eq!(c.seq(), 2);
+        assert!(c.summary().contains_key(summary::PROCESSES));
+        assert!(!c.thread_load().is_empty());
+        let me = std::process::id();
+        let rows = c.processes(sort::PID, "", 0).unwrap();
+        let row = rows.iter().find(|r| r.pid == me).unwrap();
+        assert!(row.memory > 0);
+        assert!(row.disk >= 0.0, "own process io should be readable");
+        assert_eq!(c.history(metric::CPU, 60).unwrap().len(), 1);
+        assert!(c.history("cpu0", 60).is_some());
+        assert!(c.history("nope", 60).is_none());
+        assert!(c.processes("nope", "", 0).is_err());
+        assert!(c.processes(sort::CPU, "", 3).unwrap().len() <= 3);
+        let s = c.summary();
+        assert!(s.contains_key(summary::MEM_TOTAL));
+    }
+}

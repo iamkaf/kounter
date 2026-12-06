@@ -1,0 +1,404 @@
+//! Parsers for `/proc` and `/sys` files. Each takes the file's bytes, allocates nothing, and
+//! returns `None` for input it can't make sense of rather than panicking.
+
+/// Split on spaces, skipping empty fields.
+fn fields(line: &[u8]) -> impl Iterator<Item = &[u8]> {
+    line.split(|&b| b == b' ').filter(|f| !f.is_empty())
+}
+
+/// A whole field of ASCII digits.
+pub fn parse_u64(field: &[u8]) -> Option<u64> {
+    if field.is_empty() {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &b in field {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(n)
+}
+
+fn parse_i64(field: &[u8]) -> Option<i64> {
+    match field.split_first() {
+        Some((b'-', rest)) => parse_u64(rest)
+            .and_then(|n| i64::try_from(n).ok())
+            .map(|n| -n),
+        _ => parse_u64(field).and_then(|n| i64::try_from(n).ok()),
+    }
+}
+
+/// A sysfs file holding one number, such as `scaling_cur_freq` or `temp1_input`.
+pub fn single_u64(buf: &[u8]) -> Option<u64> {
+    parse_u64(buf.trim_ascii())
+}
+
+/// Jiffies from one `cpu` line of `/proc/stat`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CpuTimes {
+    pub user: u64,
+    pub nice: u64,
+    pub system: u64,
+    pub idle: u64,
+    pub iowait: u64,
+    pub irq: u64,
+    pub softirq: u64,
+    pub steal: u64,
+}
+
+impl CpuTimes {
+    /// Guest time is already counted in `user` and `nice`, so it is left out.
+    pub fn total(&self) -> u64 {
+        self.user
+            + self.nice
+            + self.system
+            + self.idle
+            + self.iowait
+            + self.irq
+            + self.softirq
+            + self.steal
+    }
+
+    pub fn idle_all(&self) -> u64 {
+        self.idle + self.iowait
+    }
+
+    /// Busy share between `prev` and `self`, 0–100.
+    pub fn load_since(&self, prev: &CpuTimes) -> f64 {
+        let total = self.total().saturating_sub(prev.total());
+        if total == 0 {
+            return 0.0;
+        }
+        let idle = self.idle_all().saturating_sub(prev.idle_all());
+        (total.saturating_sub(idle)) as f64 * 100.0 / total as f64
+    }
+}
+
+fn parse_cpu_times(mut it: impl Iterator<Item = u64>) -> CpuTimes {
+    let mut next = || it.next().unwrap_or(0);
+    CpuTimes {
+        user: next(),
+        nice: next(),
+        system: next(),
+        idle: next(),
+        iowait: next(),
+        irq: next(),
+        softirq: next(),
+        steal: next(),
+    }
+}
+
+/// `/proc/stat`: the aggregate `cpu` line into `total`, and each `cpuN` line into
+/// `per_thread[N]`. `per_thread` only grows, so after the first call this doesn't allocate.
+/// Threads that are offline keep their previous values.
+pub fn proc_stat(buf: &[u8], total: &mut CpuTimes, per_thread: &mut Vec<CpuTimes>) -> Option<()> {
+    let mut saw_total = false;
+    for line in buf.split(|&b| b == b'\n') {
+        let Some(rest) = line.strip_prefix(b"cpu") else {
+            // The cpu lines come first; nothing after them is needed.
+            break;
+        };
+        let mut it = fields(rest);
+        let first = it.next()?;
+        let values = it.filter_map(parse_u64);
+        if rest.first() == Some(&b' ') {
+            // `first` was the first number of the aggregate line.
+            let user = parse_u64(first)?;
+            *total = parse_cpu_times(std::iter::once(user).chain(values));
+            saw_total = true;
+        } else {
+            let index = usize::try_from(parse_u64(first)?).ok()?;
+            if index >= per_thread.len() {
+                per_thread.resize(index + 1, CpuTimes::default());
+            }
+            per_thread[index] = parse_cpu_times(values);
+        }
+    }
+    saw_total.then_some(())
+}
+
+/// The parts of `/proc/meminfo` Kounter uses, in bytes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MemInfo {
+    pub total: u64,
+    pub available: u64,
+    pub swap_total: u64,
+    pub swap_free: u64,
+}
+
+impl MemInfo {
+    pub fn used(&self) -> u64 {
+        self.total.saturating_sub(self.available)
+    }
+
+    pub fn swap_used(&self) -> u64 {
+        self.swap_total.saturating_sub(self.swap_free)
+    }
+}
+
+pub fn meminfo(buf: &[u8]) -> Option<MemInfo> {
+    let mut m = MemInfo::default();
+    let mut found = 0;
+    for line in buf.split(|&b| b == b'\n') {
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let slot = match &line[..colon] {
+            b"MemTotal" => &mut m.total,
+            b"MemAvailable" => &mut m.available,
+            b"SwapTotal" => &mut m.swap_total,
+            b"SwapFree" => &mut m.swap_free,
+            _ => continue,
+        };
+        *slot = parse_u64(fields(&line[colon + 1..]).next()?)? * 1024;
+        found += 1;
+        if found == 4 {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// The fields Kounter uses from `/proc/[pid]/stat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PidStat<'a> {
+    pub comm: &'a [u8],
+    pub state: u8,
+    pub ppid: u32,
+    /// `PF_*` flags; see [`PF_KTHREAD`].
+    pub flags: u32,
+    /// User + system time, jiffies.
+    pub cpu_ticks: u64,
+    pub nice: i32,
+    pub threads: u32,
+    /// Jiffies after boot. Together with the PID, identifies a process across PID reuse.
+    pub start_time: u64,
+    /// Resident set size, pages.
+    pub rss_pages: u64,
+}
+
+/// Set in [`PidStat::flags`] for kernel threads.
+pub const PF_KTHREAD: u32 = 0x0020_0000;
+
+/// `/proc/[pid]/stat`. The name sits in parentheses and may itself contain spaces and
+/// parentheses, so it runs from the first `(` to the last `)`.
+pub fn pid_stat(buf: &[u8]) -> Option<PidStat<'_>> {
+    let open = buf.iter().position(|&b| b == b'(')?;
+    let close = buf.iter().rposition(|&b| b == b')')?;
+    let comm = buf.get(open + 1..close)?;
+    // Fields after the name, counted from 0: state ppid pgrp session tty_nr tpgid flags minflt
+    // cminflt majflt cmajflt utime(11) stime(12) cutime cstime priority nice(16)
+    // num_threads(17) itrealvalue starttime(19) …
+    let mut it = fields(buf.get(close + 1..)?.trim_ascii_end());
+    let state = *it.next()?.first()?;
+    let ppid = u32::try_from(parse_u64(it.next()?)?).ok()?;
+    let mut it = it.skip(4);
+    let flags = u32::try_from(parse_u64(it.next()?)?).ok()?;
+    let mut it = it.skip(4);
+    let utime = parse_u64(it.next()?)?;
+    let stime = parse_u64(it.next()?)?;
+    let mut it = it.skip(3);
+    let nice = i32::try_from(parse_i64(it.next()?)?).ok()?;
+    let threads = u32::try_from(parse_u64(it.next()?)?).ok()?;
+    let start_time = parse_u64(it.nth(1)?)?;
+    let rss_pages = parse_u64(it.nth(1)?)?;
+    Some(PidStat {
+        comm,
+        state,
+        ppid,
+        flags,
+        cpu_ticks: utime + stime,
+        nice,
+        threads,
+        start_time,
+        rss_pages,
+    })
+}
+
+/// `/proc/[pid]/statm`: (resident, shared) in pages.
+pub fn statm(buf: &[u8]) -> Option<(u64, u64)> {
+    let mut it = fields(buf.trim_ascii_end());
+    let resident = parse_u64(it.nth(1)?)?;
+    let shared = parse_u64(it.next()?)?;
+    Some((resident, shared))
+}
+
+/// `/proc/[pid]/io`: (read_bytes, write_bytes), the bytes that reached storage.
+pub fn pid_io(buf: &[u8]) -> Option<(u64, u64)> {
+    let mut read = None;
+    let mut write = None;
+    for line in buf.split(|&b| b == b'\n') {
+        if let Some(v) = line.strip_prefix(b"read_bytes: ") {
+            read = parse_u64(v);
+        } else if let Some(v) = line.strip_prefix(b"write_bytes: ") {
+            write = parse_u64(v);
+            break;
+        }
+    }
+    Some((read?, write?))
+}
+
+/// The first `model name` in `/proc/cpuinfo`.
+pub fn cpu_model(buf: &[u8]) -> Option<&str> {
+    buf.split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(b"model name"))
+        .and_then(|rest| {
+            let colon = rest.iter().position(|&b| b == b':')?;
+            std::str::from_utf8(rest[colon + 1..].trim_ascii()).ok()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROC_STAT: &[u8] = include_bytes!("../tests/fixtures/proc_stat");
+    const MEMINFO: &[u8] = include_bytes!("../tests/fixtures/meminfo");
+    const PID_STAT: &[u8] = include_bytes!("../tests/fixtures/pid_stat");
+    const PID_STAT_SPACES: &[u8] = include_bytes!("../tests/fixtures/pid_stat_spaces");
+    const PID_STAT_PARENS: &[u8] = include_bytes!("../tests/fixtures/pid_stat_parens");
+    const PID_STAT_KTHREAD: &[u8] = include_bytes!("../tests/fixtures/pid_stat_kthread");
+    const PID_STATM: &[u8] = include_bytes!("../tests/fixtures/pid_statm");
+    const PID_IO: &[u8] = include_bytes!("../tests/fixtures/pid_io");
+
+    #[test]
+    fn numbers() {
+        assert_eq!(parse_u64(b"0"), Some(0));
+        assert_eq!(parse_u64(b"18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_u64(b"18446744073709551616"), None);
+        assert_eq!(parse_u64(b""), None);
+        assert_eq!(parse_u64(b"12a"), None);
+        assert_eq!(parse_i64(b"-20"), Some(-20));
+        assert_eq!(single_u64(b"4871234\n"), Some(4_871_234));
+    }
+
+    #[test]
+    fn proc_stat_reads_every_thread() {
+        let mut total = CpuTimes::default();
+        let mut threads = Vec::new();
+        proc_stat(PROC_STAT, &mut total, &mut threads).unwrap();
+        assert_eq!(threads.len(), 24);
+        assert!(total.total() > 0);
+        // The aggregate is the sum of the threads, give or take the jiffies that pass while
+        // the kernel writes the file.
+        let close = |a: u64, b: u64| a.abs_diff(b) * 1000 < b;
+        let user: u64 = threads.iter().map(|t| t.user).sum();
+        assert!(close(user, total.user), "{user} vs {}", total.user);
+        let idle: u64 = threads.iter().map(|t| t.idle).sum();
+        assert!(close(idle, total.idle), "{idle} vs {}", total.idle);
+    }
+
+    #[test]
+    fn proc_stat_reuses_its_buffer() {
+        let mut total = CpuTimes::default();
+        let mut threads = Vec::with_capacity(24);
+        proc_stat(PROC_STAT, &mut total, &mut threads).unwrap();
+        let ptr = threads.as_ptr();
+        proc_stat(PROC_STAT, &mut total, &mut threads).unwrap();
+        assert_eq!(ptr, threads.as_ptr());
+        assert_eq!(threads.len(), 24);
+    }
+
+    #[test]
+    fn proc_stat_rejects_garbage() {
+        let mut total = CpuTimes::default();
+        let mut threads = Vec::new();
+        assert!(proc_stat(b"", &mut total, &mut threads).is_none());
+        assert!(proc_stat(b"intr 1 2 3\n", &mut total, &mut threads).is_none());
+    }
+
+    #[test]
+    fn load_between_samples() {
+        let a = CpuTimes {
+            user: 100,
+            idle: 900,
+            ..Default::default()
+        };
+        let b = CpuTimes {
+            user: 150,
+            idle: 950,
+            ..Default::default()
+        };
+        assert_eq!(b.load_since(&a), 50.0);
+        assert_eq!(a.load_since(&a), 0.0);
+        // A counter that went backwards (CPU hot-unplug) doesn't panic.
+        assert_eq!(a.load_since(&b), 0.0);
+    }
+
+    #[test]
+    fn meminfo_values_in_bytes() {
+        let m = meminfo(MEMINFO).unwrap();
+        assert!(m.total > 0);
+        assert!(m.available <= m.total);
+        assert_eq!(m.total % 1024, 0);
+        assert!(m.used() < m.total);
+        assert!(meminfo(b"MemTotal: 1 kB\n").is_none());
+    }
+
+    #[test]
+    fn pid_stat_plain() {
+        let s = pid_stat(PID_STAT).unwrap();
+        assert_eq!(s.comm, b"plasmashell");
+        assert!(s.threads > 1);
+        assert!(s.start_time > 0);
+    }
+
+    #[test]
+    fn pid_stat_name_with_spaces() {
+        let s = pid_stat(PID_STAT_SPACES).unwrap();
+        assert_eq!(s.comm, b"UVM global queue");
+        assert_eq!(s.ppid, 2);
+        assert_eq!(s.state, b'S');
+        assert_eq!(s.cpu_ticks, 2);
+        assert_eq!(s.threads, 1);
+        assert_eq!(s.start_time, 2471);
+        assert_eq!(s.rss_pages, 0);
+        assert_eq!(pid_stat(PID_STAT).unwrap().rss_pages, 89901);
+    }
+
+    #[test]
+    fn pid_stat_name_with_parens() {
+        let s = pid_stat(PID_STAT_PARENS).unwrap();
+        assert_eq!(s.comm, b"a) b (c");
+        assert_eq!(s.state, b'R');
+        assert_eq!(s.nice, 0);
+    }
+
+    #[test]
+    fn pid_stat_kernel_thread() {
+        let s = pid_stat(PID_STAT_KTHREAD).unwrap();
+        assert_eq!(s.comm, b"kthreadd");
+        assert_eq!(s.ppid, 0);
+        assert_ne!(s.flags & PF_KTHREAD, 0);
+        assert_eq!(pid_stat(PID_STAT).unwrap().flags & PF_KTHREAD, 0);
+    }
+
+    #[test]
+    fn pid_stat_truncated() {
+        // A short buffer never yields a process.
+        for len in 0..40 {
+            assert!(pid_stat(&PID_STAT[..len]).is_none(), "len {len}");
+        }
+    }
+
+    #[test]
+    fn statm_resident_and_shared() {
+        assert_eq!(statm(PID_STATM), Some((90577, 36356)));
+        assert_eq!(statm(b"1 2"), None);
+    }
+
+    #[test]
+    fn io_bytes() {
+        assert_eq!(pid_io(PID_IO), Some((3_551_137_792, 114_675_712)));
+        assert_eq!(pid_io(b""), None);
+    }
+
+    #[test]
+    fn cpuinfo_model() {
+        let info = b"processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 9 7900X 12-Core Processor\n";
+        assert_eq!(cpu_model(info), Some("AMD Ryzen 9 7900X 12-Core Processor"));
+        assert_eq!(cpu_model(b""), None);
+    }
+}

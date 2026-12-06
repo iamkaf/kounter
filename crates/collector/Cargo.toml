@@ -1,0 +1,21 @@
+[package]
+name = "kounter-collector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kounter-proto = { version = "0.1.0", path = "../proto" }
+libc = "0.2.191"
+zbus = "6.6.0"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "parsers"
+harness = false
