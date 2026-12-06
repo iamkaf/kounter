@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use zbus::{OwnedVariant, Str};
 
@@ -57,6 +58,19 @@ struct Proc {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnknownSort;
 
+/// A network interface as of the last sample.
+struct NetIf {
+    name: Box<[u8]>,
+    /// Backed by a device (`/sys/class/net/<name>/device`). Only these count towards the
+    /// totals: traffic through a bridge, tunnel or VPN also crosses a physical interface, and
+    /// counting both would count it twice.
+    physical: bool,
+    rx: u64,
+    tx: u64,
+    /// The `seq` of the sample that last listed it.
+    seen: u64,
+}
+
 pub struct Collector {
     tick: Duration,
     page_size: u64,
@@ -64,11 +78,13 @@ pub struct Collector {
     clk_tck: f64,
     euid: u32,
     cpu_model: Option<String>,
+    cpu_cores: Option<u32>,
 
     stat: Option<SysFile>,
     meminfo: Option<SysFile>,
     freq: Vec<SysFile>,
     temp: Option<SysFile>,
+    net_dev: Option<SysFile>,
 
     total: CpuTimes,
     prev_total: CpuTimes,
@@ -83,6 +99,10 @@ pub struct Collector {
     freq_max_mhz: Option<f64>,
     temp_c: Option<f64>,
     mem: MemInfo,
+    net_ifs: Vec<NetIf>,
+    /// Bytes per second over the last tick, physical interfaces only.
+    net_down: f64,
+    net_up: f64,
 
     /// The collector's own `/proc/self/stat`, and what it said last tick.
     self_stat: Option<SysFile>,
@@ -106,6 +126,8 @@ pub struct Collector {
     hist_threads: Vec<Ring>,
     hist_mem: Ring,
     hist_swap: Ring,
+    hist_net_down: Ring,
+    hist_net_up: Ring,
 
     /// Scratch space reused for every per-process path and file read.
     path: String,
@@ -118,9 +140,11 @@ impl Collector {
         // SAFETY: sysconf has no preconditions.
         let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
         let mut buf = Vec::with_capacity(4096);
-        let cpu_model = read_into("/proc/cpuinfo", &mut buf)
-            .ok()
-            .and_then(|()| parse::cpu_model(&buf).map(str::to_owned));
+        let cpuinfo = read_into("/proc/cpuinfo", &mut buf).is_ok();
+        let cpu_model = cpuinfo
+            .then(|| parse::cpu_model(&buf).map(str::to_owned))
+            .flatten();
+        let cpu_cores = cpuinfo.then(|| parse::cpu_cores(&buf)).flatten();
         let capacity = samples_in(HISTORY, tick);
         Self {
             tick,
@@ -133,10 +157,12 @@ impl Collector {
             // SAFETY: geteuid has no preconditions and cannot fail.
             euid: unsafe { libc::geteuid() },
             cpu_model,
+            cpu_cores,
             stat: SysFile::open("/proc/stat").ok(),
             meminfo: SysFile::open("/proc/meminfo").ok(),
             freq: open_cpufreq(),
             temp: open_cpu_temp(),
+            net_dev: SysFile::open("/proc/net/dev").ok(),
             total: CpuTimes::default(),
             prev_total: CpuTimes::default(),
             threads: Vec::new(),
@@ -149,6 +175,9 @@ impl Collector {
             freq_max_mhz: None,
             temp_c: None,
             mem: MemInfo::default(),
+            net_ifs: Vec::new(),
+            net_down: 0.0,
+            net_up: 0.0,
             self_stat: SysFile::open("/proc/self/stat").ok(),
             self_ticks: None,
             self_cpu: 0.0,
@@ -165,6 +194,8 @@ impl Collector {
             hist_threads: Vec::new(),
             hist_mem: Ring::new(capacity),
             hist_swap: Ring::new(capacity),
+            hist_net_down: Ring::new(capacity),
+            hist_net_up: Ring::new(capacity),
             path: String::with_capacity(64),
             buf,
         }
@@ -184,6 +215,7 @@ impl Collector {
         self.sample_cpu();
         self.sample_memory();
         self.sample_sensors();
+        self.sample_network(dt);
         self.sample_self(dt);
         if self.wants_processes(now) {
             self.scan_processes(now);
@@ -246,6 +278,46 @@ impl Collector {
             .as_mut()
             .and_then(|f| f.read().ok().and_then(parse::single_u64))
             .map(|milli| milli as f64 / 1000.0);
+    }
+
+    fn sample_network(&mut self, dt: Option<Duration>) {
+        let Some(buf) = self.net_dev.as_mut().and_then(|f| f.read().ok()) else {
+            return;
+        };
+        let seq = self.seq;
+        let (mut rx_delta, mut tx_delta) = (0u64, 0u64);
+        for (name, rx, tx) in parse::net_dev(buf) {
+            let i = match self.net_ifs.iter().position(|n| *n.name == *name) {
+                Some(i) => i,
+                None => {
+                    // New interface (rare): look up once whether a device backs it.
+                    let physical = std::str::from_utf8(name).is_ok_and(|n| {
+                        n != "lo" && Path::new("/sys/class/net").join(n).join("device").exists()
+                    });
+                    self.net_ifs.push(NetIf {
+                        name: name.into(),
+                        physical,
+                        rx,
+                        tx,
+                        seen: seq,
+                    });
+                    continue;
+                }
+            };
+            let n = &mut self.net_ifs[i];
+            // Only an interface also listed last sample has a delta; one that went away and
+            // came back starts over from its new counters.
+            if n.physical && n.seen + 1 == seq {
+                rx_delta += rx.saturating_sub(n.rx);
+                tx_delta += tx.saturating_sub(n.tx);
+            }
+            (n.rx, n.tx, n.seen) = (rx, tx, seq);
+        }
+        self.net_ifs.retain(|n| n.seen == seq);
+        if let Some(dt) = dt.filter(|dt| !dt.is_zero()) {
+            self.net_down = rx_delta as f64 / dt.as_secs_f64();
+            self.net_up = tx_delta as f64 / dt.as_secs_f64();
+        }
     }
 
     /// Percent of the whole machine for `ticks` of CPU time used over `dt`.
@@ -451,6 +523,8 @@ impl Collector {
         self.hist_mem.push(percent(self.mem.used(), self.mem.total));
         self.hist_swap
             .push(percent(self.mem.swap_used(), self.mem.swap_total));
+        self.hist_net_down.push(self.net_down);
+        self.hist_net_up.push(self.net_up);
     }
 
     fn ring(&self, name: &str) -> Option<&Ring> {
@@ -458,6 +532,8 @@ impl Collector {
             metric::CPU => Some(&self.hist_cpu),
             metric::MEMORY => Some(&self.hist_mem),
             metric::SWAP => Some(&self.hist_swap),
+            metric::NET_DOWN => Some(&self.hist_net_down),
+            metric::NET_UP => Some(&self.hist_net_up),
             _ => {
                 let index: usize = name.strip_prefix(metric::CPU_THREAD_PREFIX)?.parse().ok()?;
                 self.hist_threads.get(index)
@@ -499,6 +575,9 @@ impl Collector {
         if let Some(v) = self.temp_c {
             put(summary::CPU_TEMP, v.into());
         }
+        if let Some(v) = self.cpu_cores {
+            put(summary::CPU_CORES, v.into());
+        }
         if let Some(v) = &self.cpu_model {
             put(summary::CPU_MODEL, Str::from(v.clone()).into());
         }
@@ -506,6 +585,10 @@ impl Collector {
         put(summary::MEM_TOTAL, self.mem.total.into());
         put(summary::SWAP_USED, self.mem.swap_used().into());
         put(summary::SWAP_TOTAL, self.mem.swap_total.into());
+        if self.net_dev.is_some() {
+            put(summary::NET_DOWN, self.net_down.into());
+            put(summary::NET_UP, self.net_up.into());
+        }
         if self.last_proc_scan.is_some() {
             put(summary::PROCESSES, self.process_count.into());
             put(summary::THREADS, self.thread_count.into());

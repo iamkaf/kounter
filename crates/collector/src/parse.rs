@@ -250,6 +250,41 @@ pub fn cpu_model(buf: &[u8]) -> Option<&str> {
         })
 }
 
+/// Physical cores in `/proc/cpuinfo`: distinct (`physical id`, `core id`) pairs. `None` when
+/// the file lists neither (some virtual machines and non-x86 kernels).
+pub fn cpu_cores(buf: &[u8]) -> Option<u32> {
+    let value = |line: &[u8]| {
+        let colon = line.iter().position(|&b| b == b':')?;
+        parse_u64(line[colon + 1..].trim_ascii())
+    };
+    let mut package = 0;
+    let mut cores: Vec<(u64, u64)> = Vec::new();
+    for line in buf.split(|&b| b == b'\n') {
+        if line.starts_with(b"physical id") {
+            package = value(line)?;
+        } else if line.starts_with(b"core id") {
+            let core = (package, value(line)?);
+            if !cores.contains(&core) {
+                cores.push(core);
+            }
+        }
+    }
+    u32::try_from(cores.len()).ok().filter(|&n| n > 0)
+}
+
+/// Each interface in `/proc/net/dev` with its received and transmitted byte counters.
+pub fn net_dev(buf: &[u8]) -> impl Iterator<Item = (&[u8], u64, u64)> {
+    // Two header lines, then `  name: rx_bytes rx_packets … (8 receive fields) tx_bytes …`.
+    buf.split(|&b| b == b'\n').skip(2).filter_map(|line| {
+        let colon = line.iter().position(|&b| b == b':')?;
+        let name = line[..colon].trim_ascii();
+        let mut f = fields(&line[colon + 1..]);
+        let rx = parse_u64(f.next()?)?;
+        let tx = parse_u64(f.nth(7)?)?;
+        Some((name, rx, tx))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +297,21 @@ mod tests {
     const PID_STAT_KTHREAD: &[u8] = include_bytes!("../tests/fixtures/pid_stat_kthread");
     const PID_STATM: &[u8] = include_bytes!("../tests/fixtures/pid_statm");
     const PID_IO: &[u8] = include_bytes!("../tests/fixtures/pid_io");
+    const NET_DEV: &[u8] = include_bytes!("../tests/fixtures/net_dev");
+
+    #[test]
+    fn net_dev_interfaces() {
+        let all: Vec<_> = net_dev(NET_DEV).collect();
+        assert_eq!(all.len(), 6);
+        assert_eq!(all[0], (&b"lo"[..], 4022329104, 4022329104));
+        assert_eq!(all[1], (&b"eno1"[..], 32509494703, 18151418315));
+        assert_eq!(all[3], (&b"tailscale0"[..], 13735, 3290249));
+        // Nothing guarantees a space after the colon.
+        let tight = b"h1\nh2\nveth1234567:5 0 0 0 0 0 0 0 7 0 0 0 0 0 0 0\n";
+        assert_eq!(net_dev(tight).next(), Some((&b"veth1234567"[..], 5, 7)));
+        assert_eq!(net_dev(b"").count(), 0);
+        assert_eq!(net_dev(b"h1\nh2\n  eth0: 12 3\n").count(), 0);
+    }
 
     #[test]
     fn numbers() {
@@ -400,5 +450,16 @@ mod tests {
         let info = b"processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 9 7900X 12-Core Processor\n";
         assert_eq!(cpu_model(info), Some("AMD Ryzen 9 7900X 12-Core Processor"));
         assert_eq!(cpu_model(b""), None);
+    }
+
+    #[test]
+    fn cpuinfo_cores() {
+        let info = include_bytes!("../tests/fixtures/cpuinfo");
+        assert_eq!(cpu_model(info), Some("AMD Ryzen 9 7900X 12-Core Processor"));
+        assert_eq!(cpu_cores(info), Some(12));
+        assert_eq!(cpu_cores(b"processor\t: 0\n"), None);
+        // Two packages with the same core ids.
+        let two = b"physical id\t: 0\ncore id\t: 0\nphysical id\t: 1\ncore id\t: 0\n";
+        assert_eq!(cpu_cores(two), Some(2));
     }
 }

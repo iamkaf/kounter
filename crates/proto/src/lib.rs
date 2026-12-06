@@ -11,7 +11,7 @@ pub const BUS_NAME: &str = "io.github.iamkaf.Kounter";
 pub const OBJECT_PATH: &str = "/io/github/iamkaf/Kounter";
 pub const INTERFACE: &str = "io.github.iamkaf.Kounter";
 
-/// Metric names accepted by `History` and `Sparkline`. All values are percentages (0–100).
+/// Metric names accepted by `History` and `Sparkline`.
 pub mod metric {
     /// Total CPU load.
     pub const CPU: &str = "cpu";
@@ -21,6 +21,10 @@ pub mod metric {
     pub const MEMORY: &str = "mem";
     /// Swap in use as a share of SwapTotal (0 when there is no swap).
     pub const SWAP: &str = "swap";
+    /// Bytes per second received, all physical network interfaces together.
+    pub const NET_DOWN: &str = "net_down";
+    /// Bytes per second sent, all physical network interfaces together.
+    pub const NET_UP: &str = "net_up";
 }
 
 /// Keys of the `Summary()` dictionary. A key is missing when the value is unavailable on this
@@ -34,6 +38,8 @@ pub mod summary {
     pub const CPU: &str = "cpu";
     /// `u`: number of hardware threads.
     pub const CPU_THREADS: &str = "cpu_threads";
+    /// `u`: number of physical cores.
+    pub const CPU_CORES: &str = "cpu_cores";
     /// `d`: average current frequency across threads, MHz.
     pub const CPU_FREQ_MHZ: &str = "cpu_freq_mhz";
     /// `d`: highest current frequency of any thread, MHz.
@@ -50,6 +56,11 @@ pub mod summary {
     pub const SWAP_USED: &str = "swap_used";
     /// `t`: bytes.
     pub const SWAP_TOTAL: &str = "swap_total";
+    /// `d`: bytes per second received over the last tick, physical interfaces only (bridges,
+    /// tunnels and VPNs carry traffic that also crosses a physical interface).
+    pub const NET_DOWN: &str = "net_down";
+    /// `d`: bytes per second sent; see [`NET_DOWN`].
+    pub const NET_UP: &str = "net_up";
     /// `u`: number of processes. Present only while some client is calling `Processes()`,
     /// since only then does the collector scan them.
     pub const PROCESSES: &str = "processes";
