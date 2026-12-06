@@ -21,3 +21,7 @@ Read `BRIEF.md` first. It is the spec: architecture, data sources, budgets, desi
 - `cargo bench -p kounter-collector`: parser benchmarks on the fixtures, plus timings of live `/proc` reads.
 - Poke a running collector: `busctl --user call io.github.iamkaf.Kounter /io/github/iamkaf/Kounter io.github.iamkaf.Kounter Summary` (or `History su cpu 60`, `Processes ssu cpu "" 10`, …).
 - Processes are scanned only while a client calls `Processes()` (at least every 10 s); see `docs/perf.md` for why.
+- `cargo run --release -p kounter`: the app (needs a collector on the session bus). With `KOUNTER_TIMING=1` it prints its startup steps and the window's decorations on stderr.
+- `cargo run -p kounter --features test-support --example screenshot -- out.png`: render the window off screen to a PNG with made-up readings (`--live` uses the running collector). No window opens on the desktop.
+- `cargo test -p kounter --features test-support`: also runs `tests/ui.rs`, which drives the view with synthetic keys and clicks.
+- `cargo clippy --all-targets --features kounter/test-support -- -D warnings` lints the example and UI tests too.

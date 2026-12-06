@@ -80,3 +80,62 @@ Nothing in procfs reports per-process CPU time more cheaply without root.
 | `/proc/[pid]/stat` | 128 ns |
 | `/proc/[pid]/statm` | 16 ns |
 | `/proc/[pid]/io` | 56 ns |
+
+## M1: app shell and Overview (2026-12-06)
+
+Measured with the release build: the app open on the Overview at 1 Hz, a collector running
+beside it, the window in view. The display runs at scale 1. The GPU work goes to the RTX
+4070 Ti Super.
+
+| | Budget | Measured |
+|---|---|---|
+| App first frame | < 200 ms cold | **325 ms** warm (3 runs: 377, 324, 327 ms), **800 ms** on the first run after a build |
+| App CPU, visible, 1 Hz | < 1% of one core | **0.50%** (30 s, `/proc/[pid]/stat`) |
+| App RSS | | 198 MiB, most of it the NVIDIA driver's mappings; 42 threads |
+| Collector CPU, widgets only (now with network) | < 0.5% | **0.028%** (was 0.018%; `/proc/net/dev` costs the kernel about 50 µs per read) |
+| Collector CPU, app open (~830 processes, a build running) | < 0.5% at ~500 processes | **0.96%** (0.87% measured from outside while the app ran) |
+
+Neither case has been compared with Mission Center yet; it isn't installed.
+
+### Where the first frame goes
+
+`KOUNTER_TIMING=1 kounter` prints each step of startup on stderr. A warm start:
+
+| Step | Ends at |
+|---|---|
+| GPUI platform up (Wayland connection) | 15 ms |
+| gpui-component, fonts, theme | 17 ms |
+| GPUI creates the window: wgpu instance, adapter and device, surface | 258 ms |
+| Kounter's view and gpui-component's `Root` built | 297 ms |
+| First frame | 324 ms |
+| First data from the collector applied | 327 ms |
+
+Window creation is three quarters of it, and none of it is Kounter's code. GPUI builds a
+wgpu instance with the Vulkan and GL backends, lists every adapter, and creates a device on
+each candidate until one can configure the window's surface. Restricting the Vulkan loader
+to one driver shows where the time goes (`VK_LOADER_DRIVERS_SELECT`, for diagnosis only):
+
+| Drivers the Vulkan loader may load | Window created at |
+|---|---|
+| All (NVIDIA, RADV, llvmpipe, …) | 245–251 ms |
+| NVIDIA only | 218–230 ms |
+| RADV only | 134–147 ms |
+
+So the NVIDIA driver's device creation alone takes about 200 ms. On this machine the 200 ms
+budget can't be met by anything in Kounter. What Kounter adds after the window exists is
+about 70 ms. The collector's first answer, with the whole hour of history, arrives a few
+milliseconds after the first frame, so the second frame already has real graphs.
+
+### The rules from BRIEF.md §4
+
+- The window is drawn before the first data arrives, which is fetched on GPUI's background
+  executor; only applying it happens on the main thread.
+- The whole hour of history is fetched once at startup and again only after a missed tick
+  (hidden window, restarted collector); each tick appends one value.
+- Graphs are one `canvas` element each, painting one path (plus one for the area) straight
+  from the samples, averaged down to about one point per two pixels for the 1 h range.
+- While the compositor reports the window as hidden (xdg-shell `suspended`, e.g.
+  minimized or on another virtual desktop), the app makes no D-Bus calls, so the collector
+  stops scanning processes ten seconds later. Not yet checked on KWin.
+- One view re-renders per tick. At 1 Hz everything on the Overview changes every tick, so
+  splitting it into entities would not save work yet.

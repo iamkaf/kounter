@@ -1,0 +1,92 @@
+//! Kounter's desktop app: a view of what the collector serves on the session bus. It reads
+//! nothing from `/proc` or `/sys` itself.
+
+pub mod client;
+pub mod format;
+pub mod graph;
+pub mod theme;
+pub mod ui;
+
+use gpui::{
+    App, AppContext as _, Bounds, Entity, TitlebarOptions, Window, WindowBounds, WindowDecorations,
+    WindowOptions, px, size,
+};
+use gpui_component::{Root, TitleBar};
+
+/// The desktop entry's name and the Wayland app ID, so KWin matches the window to its icon.
+pub const APP_ID: &str = "io.github.iamkaf.Kounter";
+
+/// Set up GPUI Component, the fonts and the theme.
+pub fn init(cx: &mut App) {
+    gpui_component::init(cx);
+    theme::init(cx);
+}
+
+pub fn window_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1280.), px(960.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(960.), px(640.))),
+        app_id: Some(APP_ID.to_owned()),
+        // The title bar holds the filter and draws its own window buttons, as mocked.
+        window_decorations: Some(WindowDecorations::Client),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Kounter".into()),
+            ..TitleBar::title_bar_options()
+        }),
+        ..TitleBar::window_options()
+    }
+}
+
+/// The window's root: gpui-component's `Root` (overlays, window border) around Kounter's view.
+pub fn root(view: Entity<ui::Kounter>, window: &mut Window, cx: &mut App) -> Entity<Root> {
+    cx.new(|cx| Root::new(view, window, cx))
+}
+
+/// Set by `KOUNTER_TIMING=1`: report startup times and the window's decorations on stderr,
+/// for docs/perf.md.
+pub fn timing() -> Option<std::time::Instant> {
+    static START: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
+    *START.get_or_init(|| std::env::var_os("KOUNTER_TIMING").map(|_| std::time::Instant::now()))
+}
+
+/// With `KOUNTER_TIMING` set, print how long since `run` started, and the wall-clock time so a
+/// launcher can add the time before `main`.
+pub fn report(what: &str) {
+    if let Some(start) = timing() {
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        eprintln!(
+            "kounter timing: {what} at {:.1} ms (epoch {:.3})",
+            start.elapsed().as_secs_f64() * 1000.0,
+            epoch.as_secs_f64()
+        );
+    }
+}
+
+pub fn run() {
+    timing();
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        .run(|cx: &mut App| {
+            report("platform ready");
+            gpui_component::init(cx);
+            report("components ready");
+            theme::init(cx);
+            report("theme and fonts ready");
+            let opened = cx.open_window(window_options(cx), |window, cx| {
+                report("window created");
+                let view = cx.new(|cx| ui::Kounter::new(window, cx));
+                root(view, window, cx)
+            });
+            report("window opened");
+            if let Err(e) = opened {
+                eprintln!("kounter: could not open a window: {e}");
+                cx.quit();
+            }
+        });
+}
