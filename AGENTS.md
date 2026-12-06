@@ -25,3 +25,4 @@ Read `BRIEF.md` first. It is the spec: architecture, data sources, budgets, desi
 - `cargo run -p kounter --features test-support --example screenshot -- out.png`: render the window off screen to a PNG with made-up readings (`--live` uses the running collector). No window opens on the desktop.
 - `cargo test -p kounter --features test-support`: also runs `tests/ui.rs`, which drives the view with synthetic keys and clicks.
 - `cargo clippy --all-targets --features kounter/test-support -- -D warnings` lints the example and UI tests too.
+- `tools/window-test.py` (after `cargo build --release`): opens the real window on KDE Plasma and drives it through KWin scripts and the RemoteDesktop portal: dragging, resizing, the window buttons, and no D-Bus calls while minimized. It takes over the pointer for about a minute, so ask before running it. The first run shows KDE's remote-control prompt; the approval is remembered in `target/window-test/`.

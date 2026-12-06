@@ -8,8 +8,8 @@ pub mod theme;
 pub mod ui;
 
 use gpui::{
-    App, AppContext as _, Bounds, Entity, TitlebarOptions, Window, WindowBounds, WindowDecorations,
-    WindowOptions, px, size,
+    App, AppContext as _, Bounds, Entity, Pixels, Size, TitlebarOptions, Window, WindowBounds,
+    WindowDecorations, WindowOptions, px, size,
 };
 use gpui_component::{Root, TitleBar};
 
@@ -22,13 +22,25 @@ pub fn init(cx: &mut App) {
     theme::init(cx);
 }
 
+/// The window's visible size when it opens, as mocked, if the screen has room.
+const WINDOW_SIZE: Size<Pixels> = size(px(1280.), px(960.));
+
+/// The transparent margin gpui-component's window border keeps around the frame for its shadow
+/// and resize band. The size a window opens at includes it; the minimum size doesn't.
+const SHADOW: Pixels = px(20.);
+
 pub fn window_options(cx: &App) -> WindowOptions {
+    let mut opening = size(
+        WINDOW_SIZE.width + SHADOW * 2.,
+        WINDOW_SIZE.height + SHADOW * 2.,
+    );
+    if let Some(display) = cx.primary_display() {
+        let screen = display.bounds().size;
+        opening.width = opening.width.min(screen.width);
+        opening.height = opening.height.min(screen.height);
+    }
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(1280.), px(960.)),
-            cx,
-        ))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, opening, cx))),
         window_min_size: Some(size(px(960.), px(640.))),
         app_id: Some(APP_ID.to_owned()),
         // The title bar holds the filter and draws its own window buttons, as mocked.

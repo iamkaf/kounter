@@ -136,6 +136,8 @@ milliseconds after the first frame, so the second frame already has real graphs.
   from the samples, averaged down to about one point per two pixels for the 1 h range.
 - While the compositor reports the window as hidden (xdg-shell `suspended`, e.g.
   minimized or on another virtual desktop), the app makes no D-Bus calls, so the collector
-  stops scanning processes ten seconds later. Not yet checked on KWin.
+  stops scanning processes ten seconds later. Checked on KWin 6.8.2 with
+  `tools/window-test.py`: 9 calls in 5 s while shown, none in 8 s while minimized, and calls
+  again within a tick of being restored.
 - One view re-renders per tick. At 1 Hz everything on the Overview changes every tick, so
   splitting it into entities would not save work yet.
