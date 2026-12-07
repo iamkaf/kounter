@@ -54,6 +54,12 @@ impl Service {
             .map_err(|_| fdo::Error::InvalidArgs(format!("unknown sort key {sort:?}")))
     }
 
+    fn process_detail(&self, pid: u32) -> fdo::Result<HashMap<String, OwnedVariant>> {
+        self.lock()
+            .process_detail(pid)
+            .ok_or_else(|| fdo::Error::InvalidArgs(format!("no process {pid}")))
+    }
+
     #[zbus(signal)]
     pub async fn tick(emitter: &SignalEmitter<'_>, seq: u64) -> zbus::Result<()>;
 }

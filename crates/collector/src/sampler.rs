@@ -1,7 +1,7 @@
 use crate::files::{ProcDir, SysFile, pread_all, read_into};
 use crate::history::Ring;
 use crate::parse::{self, CpuTimes, MemInfo};
-use kounter_proto::{ProcessInfo, metric, sort, summary};
+use kounter_proto::{ProcessInfo, detail, metric, sort, summary};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -23,6 +23,10 @@ pub const PROCESS_DEMAND: Duration = Duration::from_secs(10);
 /// The longest name the kernel keeps in `comm`; longer names are cut to this.
 const COMM_MAX: usize = 15;
 
+/// For this long after a process starts, re-read its cgroup each scan: a desktop launcher
+/// forks the app first and moves it into the app's systemd scope a moment later.
+const CGROUP_SETTLE_SECS: f64 = 5.0;
+
 /// What the collector remembers about one process between ticks.
 #[derive(Debug)]
 struct Proc {
@@ -35,6 +39,10 @@ struct Proc {
     name: String,
     cmdline: String,
     kernel_thread: bool,
+    /// See [`ProcessInfo::app`].
+    app: String,
+    /// The process is old enough that its cgroup won't change any more.
+    app_settled: bool,
     state: u8,
     nice: i32,
     threads: u32,
@@ -52,7 +60,16 @@ struct Proc {
     io_bytes: Option<(u64, u64)>,
     /// `/proc/[pid]/io` is only readable for our own processes; stop trying once refused.
     io_denied: bool,
-    disk: f64,
+    /// Bytes per second over the last tick.
+    read: f64,
+    write: f64,
+}
+
+/// A process some client asked `ProcessDetail` about: it gets a short CPU history.
+struct Watch {
+    start_time: u64,
+    cpu: Ring,
+    asked: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +94,10 @@ pub struct Collector {
     /// Jiffies per second (`USER_HZ`).
     clk_tck: f64,
     euid: u32,
+    /// When the system booted, seconds since the epoch.
+    boot_time: Option<u64>,
+    /// User names by uid.
+    users: HashMap<u32, String>,
     cpu_model: Option<String>,
     cpu_cores: Option<u32>,
 
@@ -114,6 +135,7 @@ pub struct Collector {
     /// PIDs listed this scan; kept to reuse the allocation.
     pids: Vec<u32>,
     procs: HashMap<u32, Proc>,
+    watched: HashMap<u32, Watch>,
     /// When a client last called `processes`.
     process_demand: Option<Instant>,
     /// When processes were last scanned; `None` while nobody wants them.
@@ -145,6 +167,9 @@ impl Collector {
             .then(|| parse::cpu_model(&buf).map(str::to_owned))
             .flatten();
         let cpu_cores = cpuinfo.then(|| parse::cpu_cores(&buf)).flatten();
+        let boot_time = read_into("/proc/stat", &mut buf)
+            .ok()
+            .and_then(|()| parse::boot_time(&buf));
         let capacity = samples_in(HISTORY, tick);
         Self {
             tick,
@@ -156,6 +181,8 @@ impl Collector {
             },
             // SAFETY: geteuid has no preconditions and cannot fail.
             euid: unsafe { libc::geteuid() },
+            boot_time,
+            users: HashMap::new(),
             cpu_model,
             cpu_cores,
             stat: SysFile::open("/proc/stat").ok(),
@@ -185,6 +212,7 @@ impl Collector {
             proc_dir: ProcDir::open().ok(),
             pids: Vec::new(),
             procs: HashMap::new(),
+            watched: HashMap::new(),
             process_demand: None,
             last_proc_scan: None,
             generation: 0,
@@ -222,6 +250,7 @@ impl Collector {
         } else if self.last_proc_scan.take().is_some() {
             // Nobody has asked for a while: let go of the open files and the memory.
             self.procs = HashMap::new();
+            self.watched = HashMap::new();
         }
         // The first sample has nothing to take a difference from, so its loads mean nothing.
         if dt.is_some() {
@@ -358,8 +387,9 @@ impl Collector {
             pids.clear();
         }
         let (mut processes, mut threads) = (0, 0);
+        let uptime = uptime_secs();
         for &pid in &pids {
-            if let Some(n) = self.sample_process(pid, dt) {
+            if let Some(n) = self.sample_process(pid, dt, uptime) {
                 processes += 1;
                 threads += n;
             }
@@ -367,12 +397,21 @@ impl Collector {
         self.pids = pids;
         let generation = self.generation;
         self.procs.retain(|_, p| p.seen == generation);
+        let window = PROCESS_DEMAND.max(self.tick * 3);
+        let procs = &self.procs;
+        self.watched.retain(|pid, w| {
+            let Some(p) = procs.get(pid).filter(|p| p.start_time == w.start_time) else {
+                return false;
+            };
+            w.cpu.push(p.cpu);
+            now.duration_since(w.asked) < window
+        });
         self.process_count = processes;
         self.thread_count = threads;
     }
 
     /// Refresh one process. Returns its thread count, or `None` if it exited.
-    fn sample_process(&mut self, pid: u32, dt: Option<Duration>) -> Option<u32> {
+    fn sample_process(&mut self, pid: u32, dt: Option<Duration>, uptime: f64) -> Option<u32> {
         // Re-read the stat file of the process we knew under this PID. If that fails, the
         // process is gone and the PID may already belong to a new one, so open it afresh.
         let held = match self.procs.get(&pid).and_then(|p| p.stat.as_ref()) {
@@ -428,6 +467,13 @@ impl Collector {
             _ => 0.0,
         };
         p.cpu_ticks = cpu_ticks;
+        if !p.app_settled {
+            set_path(&mut self.path, pid, "cgroup");
+            if read_into(&self.path, &mut self.buf).is_ok() {
+                p.app = parse::cgroup_app(&self.buf).unwrap_or_default();
+            }
+            p.app_settled = uptime - start_time as f64 / self.clk_tck > CGROUP_SETTLE_SECS;
+        }
 
         // Kernel threads have no memory of their own, and their I/O is root's to read.
         if p.kernel_thread {
@@ -448,17 +494,20 @@ impl Collector {
         match read_held(&mut p.io, &mut self.path, pid, "io", &mut self.buf) {
             Ok(n) => {
                 let now = parse::pid_io(&self.buf[..n]);
-                p.disk = match (p.io_bytes, now, dt) {
+                (p.read, p.write) = match (p.io_bytes, now, dt) {
                     (Some((r0, w0)), Some((r1, w1)), Some(dt)) if !dt.is_zero() => {
-                        (r1.saturating_sub(r0) + w1.saturating_sub(w0)) as f64 / dt.as_secs_f64()
+                        let secs = dt.as_secs_f64();
+                        (
+                            r1.saturating_sub(r0) as f64 / secs,
+                            w1.saturating_sub(w0) as f64 / secs,
+                        )
                     }
-                    _ => 0.0,
+                    _ => (0.0, 0.0),
                 };
                 p.io_bytes = now;
             }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 p.io_denied = true;
-                p.disk = -1.0;
             }
             Err(_) => {}
         }
@@ -493,6 +542,9 @@ impl Collector {
             name: display_name(comm, &cmdline),
             cmdline,
             kernel_thread,
+            app: String::new(),
+            // Kernel threads aren't apps; anything else gets its cgroup read on this tick.
+            app_settled: kernel_thread,
             state: b'?',
             nice: 0,
             threads: 0,
@@ -506,7 +558,8 @@ impl Collector {
             io_bytes: None,
             // Only our own processes' I/O counters are readable; don't knock on the others.
             io_denied: kernel_thread || uid != self.euid,
-            disk: 0.0,
+            read: 0.0,
+            write: 0.0,
         })
     }
 
@@ -626,7 +679,7 @@ impl Collector {
         match sort_by {
             sort::CPU | "" => rows.sort_by(|a, b| desc(a.1.cpu, b.1.cpu).then(a.0.cmp(b.0))),
             sort::MEMORY => rows.sort_by(|a, b| b.1.memory.cmp(&a.1.memory).then(a.0.cmp(b.0))),
-            sort::DISK => rows.sort_by(|a, b| desc(a.1.disk, b.1.disk).then(a.0.cmp(b.0))),
+            sort::DISK => rows.sort_by(|a, b| desc(a.1.disk(), b.1.disk()).then(a.0.cmp(b.0))),
             sort::THREADS => rows.sort_by(|a, b| b.1.threads.cmp(&a.1.threads).then(a.0.cmp(b.0))),
             // Nothing measures GPU use yet, so every process ties.
             sort::GPU | sort::PID => rows.sort_by_key(|r| *r.0),
@@ -649,10 +702,89 @@ impl Collector {
                 cpu: p.cpu,
                 memory: p.memory,
                 gpu: -1.0,
-                disk: if p.io_denied { -1.0 } else { p.disk },
+                disk: p.disk(),
                 threads: p.threads,
+                app: p.app.clone(),
             })
             .collect())
+    }
+
+    /// More about one process, for `ProcessDetail`. Asking starts (or continues) its CPU
+    /// history and keeps processes scanned. `None` if there is no such process.
+    pub fn process_detail(&mut self, pid: u32) -> Option<HashMap<String, OwnedVariant>> {
+        let now = Instant::now();
+        self.process_demand = Some(now);
+        if self.last_proc_scan.is_none() {
+            self.scan_processes(now);
+        }
+        let p = self.procs.get(&pid)?;
+        let capacity = samples_in(SPARKLINE, self.tick);
+        let watch = self.watched.entry(pid).or_insert_with(|| Watch {
+            start_time: p.start_time,
+            cpu: Ring::new(capacity),
+            asked: now,
+        });
+        if watch.start_time != p.start_time {
+            watch.start_time = p.start_time;
+            watch.cpu = Ring::new(capacity);
+        }
+        watch.asked = now;
+        let cpu_history: Vec<f64> = watch.cpu.last(capacity).collect();
+
+        let mut m = HashMap::with_capacity(20);
+        let mut put = |k: &str, v: OwnedVariant| {
+            m.insert(k.to_owned(), v);
+        };
+        put(detail::PID, pid.into());
+        put(detail::PPID, p.ppid.into());
+        if let Some(parent) = self.procs.get(&p.ppid) {
+            put(detail::PARENT_NAME, Str::from(parent.name.clone()).into());
+        }
+        put(detail::UID, p.uid.into());
+        put(detail::NAME, Str::from(p.name.clone()).into());
+        put(detail::CMDLINE, Str::from(p.cmdline.clone()).into());
+        put(detail::APP, Str::from(p.app.clone()).into());
+        put(detail::STATE, p.state.into());
+        put(detail::NICE, p.nice.into());
+        put(detail::THREADS, p.threads.into());
+        put(detail::CPU, p.cpu.into());
+        put(detail::MEMORY, p.memory.into());
+        if let Some(boot) = self.boot_time {
+            let started = boot + (p.start_time as f64 / self.clk_tck) as u64;
+            put(detail::START_TIME, started.into());
+        }
+        if !p.io_denied {
+            put(detail::READ, p.read.into());
+            put(detail::WRITE, p.write.into());
+        }
+        put(detail::CPU_HISTORY, variant(cpu_history));
+        let (uid, own) = (p.uid, !p.kernel_thread && p.uid == self.euid);
+
+        // Read on demand, for this one process.
+        if own {
+            set_path(&mut self.path, pid, "smaps_rollup");
+            if let Some(pss) = read_into(&self.path, &mut self.buf)
+                .ok()
+                .and_then(|()| parse::smaps_pss(&self.buf))
+            {
+                put(detail::PSS, pss.into());
+            }
+        }
+        set_path(&mut self.path, pid, "task");
+        let tids: Vec<u32> = std::fs::read_dir(&self.path)
+            .map(|dir| {
+                dir.flatten()
+                    .filter_map(|e| e.file_name().to_str()?.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        put(detail::TIDS, variant(tids));
+        let user = self
+            .users
+            .entry(uid)
+            .or_insert_with(|| user_name(uid).unwrap_or_else(|| uid.to_string()));
+        put(detail::USER, Str::from(user.clone()).into());
+        Some(m)
     }
 
     /// For `--dump`: a short description of each sensor that was found.
@@ -669,6 +801,56 @@ impl Collector {
             },
         )
     }
+}
+
+impl Proc {
+    /// Read + write, bytes per second; negative when unreadable.
+    fn disk(&self) -> f64 {
+        if self.io_denied {
+            -1.0
+        } else {
+            self.read + self.write
+        }
+    }
+}
+
+/// An array as a variant. Only file descriptors can fail to convert, and arrays of numbers
+/// hold none.
+fn variant<T>(values: Vec<T>) -> OwnedVariant
+where
+    T: zbus::zvariant::Type + Into<zbus::Variant<'static>>,
+{
+    OwnedVariant::try_from(zbus::Variant::from(values)).unwrap_or_else(|_| 0u8.into())
+}
+
+/// Seconds since boot, counting time suspended, as `/proc/[pid]/stat` start times do.
+fn uptime_secs() -> f64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec to write to.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+        return f64::MAX;
+    }
+    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}
+
+/// The name of the user with this uid, from the password database.
+fn user_name(uid: u32) -> Option<String> {
+    let mut buf = vec![0 as libc::c_char; 4096];
+    // SAFETY: an all-zero passwd is a valid value for getpwuid_r to overwrite.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result = std::ptr::null_mut();
+    // SAFETY: the pointers are valid for the duration of the call and `buf` is as long as we
+    // say; on success `result` points at `pwd`, whose strings point into `buf`.
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+    if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: getpwuid_r succeeded, so pw_name is a NUL-terminated string inside `buf`.
+    let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) };
+    Some(name.to_string_lossy().into_owned())
 }
 
 fn set_path(path: &mut String, pid: u32, file: &str) {
@@ -877,5 +1059,38 @@ mod tests {
         assert!(c.processes(sort::CPU, "", 3).unwrap().len() <= 3);
         let s = c.summary();
         assert!(s.contains_key(summary::MEM_TOTAL));
+
+        // Detail of our own process: everything readable, and a history that grows per scan.
+        let d = c.process_detail(me).unwrap();
+        for key in [
+            detail::NAME,
+            detail::CMDLINE,
+            detail::USER,
+            detail::PSS,
+            detail::READ,
+            detail::WRITE,
+            detail::START_TIME,
+            detail::TIDS,
+        ] {
+            assert!(d.contains_key(key), "missing {key}");
+        }
+        let tids = Vec::<u32>::try_from(d[detail::TIDS].try_clone().unwrap()).unwrap();
+        assert!(tids.contains(&me));
+        let history = |c: &mut Collector| {
+            let d = c.process_detail(me).unwrap();
+            Vec::<f64>::try_from(d[detail::CPU_HISTORY].try_clone().unwrap())
+                .unwrap()
+                .len()
+        };
+        assert_eq!(history(&mut c), 0);
+        std::thread::sleep(MIN_TICK);
+        c.sample();
+        assert_eq!(history(&mut c), 1);
+        // PID 1 belongs to root: no I/O or PSS, but the rest is there.
+        if let Some(d) = c.process_detail(1) {
+            assert!(!d.contains_key(detail::READ) && !d.contains_key(detail::PSS));
+            assert!(d.contains_key(detail::USER));
+        }
+        assert!(c.process_detail(u32::MAX).is_none());
     }
 }

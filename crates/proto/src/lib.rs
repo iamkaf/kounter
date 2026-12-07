@@ -61,8 +61,8 @@ pub mod summary {
     pub const NET_DOWN: &str = "net_down";
     /// `d`: bytes per second sent; see [`NET_DOWN`].
     pub const NET_UP: &str = "net_up";
-    /// `u`: number of processes. Present only while some client is calling `Processes()`,
-    /// since only then does the collector scan them.
+    /// `u`: number of processes. Present only while some client is calling `Processes()` or
+    /// `ProcessDetail()`, since only then does the collector scan them.
     pub const PROCESSES: &str = "processes";
     /// `u`: number of threads across all processes. Present when `processes` is.
     pub const THREADS: &str = "threads";
@@ -74,7 +74,7 @@ pub mod summary {
     pub const HISTORY_SECONDS: &str = "history_seconds";
 }
 
-/// One row of `Processes()`. D-Bus signature `(uuusydtddu)`.
+/// One row of `Processes()`. D-Bus signature `(uuusydtddus)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct ProcessInfo {
     pub pid: u32,
@@ -92,6 +92,52 @@ pub struct ProcessInfo {
     /// Disk read + write, bytes per second; negative when unreadable (another user's process).
     pub disk: f64,
     pub threads: u32,
+    /// The desktop application the process belongs to (`org.kde.konsole`), from the systemd
+    /// scope or service the desktop launched it in; empty for everything else.
+    pub app: String,
+}
+
+/// Keys of the `ProcessDetail()` dictionary. Keys whose value the collector can't read (the
+/// I/O counters and PSS of another user's process) are missing.
+pub mod detail {
+    /// `u`
+    pub const PID: &str = "pid";
+    /// `u`
+    pub const PPID: &str = "ppid";
+    /// `s`: the parent's name.
+    pub const PARENT_NAME: &str = "parent_name";
+    /// `u`
+    pub const UID: &str = "uid";
+    /// `s`: the owner's user name.
+    pub const USER: &str = "user";
+    /// `s`
+    pub const NAME: &str = "name";
+    /// `s`: arguments separated by spaces.
+    pub const CMDLINE: &str = "cmdline";
+    /// `s`: see [`ProcessInfo::app`](super::ProcessInfo::app).
+    pub const APP: &str = "app";
+    /// `y`: kernel state letter.
+    pub const STATE: &str = "state";
+    /// `i`
+    pub const NICE: &str = "nice";
+    /// `u`
+    pub const THREADS: &str = "threads";
+    /// `au`: the thread IDs, for changing the priority of every thread.
+    pub const TIDS: &str = "tids";
+    /// `t`: seconds since the Unix epoch.
+    pub const START_TIME: &str = "start_time";
+    /// `d`: percent of the whole machine.
+    pub const CPU: &str = "cpu";
+    /// `ad`: CPU use over the last 60 seconds, oldest first, from when it was first asked for.
+    pub const CPU_HISTORY: &str = "cpu_history";
+    /// `t`: private resident memory, bytes (as in `Processes()`).
+    pub const MEMORY: &str = "memory";
+    /// `t`: proportional set size, bytes, from `smaps_rollup`.
+    pub const PSS: &str = "pss";
+    /// `d`: bytes per second read from storage.
+    pub const READ: &str = "read";
+    /// `d`: bytes per second written to storage.
+    pub const WRITE: &str = "write";
 }
 
 /// Sort keys accepted by `Processes()`. Numeric keys sort descending, `name` and `pid` ascending.
@@ -135,6 +181,11 @@ pub trait Kounter {
         filter: &str,
         limit: u32,
     ) -> zbus::Result<Vec<ProcessInfo>>;
+
+    /// More about one process; see [`detail`] for the keys. Fails with `InvalidArgs` when no
+    /// such process exists. Calling it keeps a 60-second CPU history of the process (for as
+    /// long as calls keep coming, at least every 10 seconds) and keeps processes scanned.
+    async fn process_detail(&self, pid: u32) -> zbus::Result<HashMap<String, OwnedVariant>>;
 
     /// Emitted after each sample.
     #[zbus(signal)]

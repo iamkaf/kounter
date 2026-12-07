@@ -1,0 +1,2 @@
+1:net_cls:/
+0::/user.slice/user-1000.slice/user@1000.service/session.slice/plasma-plasmashell.service

@@ -240,6 +240,74 @@ pub fn pid_io(buf: &[u8]) -> Option<(u64, u64)> {
     Some((read?, write?))
 }
 
+/// `btime` in `/proc/stat`: when the system booted, seconds since the epoch.
+pub fn boot_time(buf: &[u8]) -> Option<u64> {
+    buf.split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(b"btime "))
+        .and_then(parse_u64)
+}
+
+/// `Pss:` in `/proc/[pid]/smaps_rollup`, in bytes.
+pub fn smaps_pss(buf: &[u8]) -> Option<u64> {
+    let line = buf
+        .split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(b"Pss:"))?;
+    let kb = fields(line).next().and_then(parse_u64)?;
+    Some(kb * 1024)
+}
+
+/// The desktop application a process was launched as, from `/proc/[pid]/cgroup`.
+///
+/// Desktops start applications in systemd units named
+/// `app[-<launcher>]-<id>[@<random>].service` or `app[-<launcher>]-<id>-<random>.scope`, with
+/// any `-` inside the id escaped as `\x2d`. Returns the id (`org.kde.konsole`), or `None` for
+/// processes outside such a unit.
+pub fn cgroup_app(buf: &[u8]) -> Option<String> {
+    // The unified hierarchy's line is `0::<path>`.
+    let path = buf
+        .split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(b"0::"))?;
+    let unit = path
+        .rsplit(|&b| b == b'/')
+        .find(|c| c.starts_with(b"app-") && (c.ends_with(b".scope") || c.ends_with(b".service")))?;
+    let id = if let Some(service) = unit.strip_suffix(b".service") {
+        let service = service.split(|&b| b == b'@').next()?;
+        service.rsplit(|&b| b == b'-').next()?
+    } else {
+        // Drop the random part, then take what is left after the launcher, if any.
+        let scope = unit.strip_suffix(b".scope")?;
+        let mut parts = scope.rsplit(|&b| b == b'-');
+        parts.next()?;
+        parts.next()?
+    };
+    if id.is_empty() || id == b"app" {
+        return None;
+    }
+    Some(unescape_unit(id))
+}
+
+/// Undo systemd's `\xNN` escapes in a unit name.
+fn unescape_unit(s: &[u8]) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'\\'
+            && s.get(i + 1) == Some(&b'x')
+            && let Some(byte) = s
+                .get(i + 2..i + 4)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(byte);
+            i += 4;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The first `model name` in `/proc/cpuinfo`.
 pub fn cpu_model(buf: &[u8]) -> Option<&str> {
     buf.split(|&b| b == b'\n')
@@ -298,6 +366,53 @@ mod tests {
     const PID_STATM: &[u8] = include_bytes!("../tests/fixtures/pid_statm");
     const PID_IO: &[u8] = include_bytes!("../tests/fixtures/pid_io");
     const NET_DEV: &[u8] = include_bytes!("../tests/fixtures/net_dev");
+
+    #[test]
+    fn boot_time_from_proc_stat() {
+        assert!(boot_time(PROC_STAT).is_some_and(|t| t > 1_600_000_000));
+        assert_eq!(boot_time(b"cpu 1 2 3\n"), None);
+    }
+
+    #[test]
+    fn pss_in_bytes() {
+        let rollup = include_bytes!("../tests/fixtures/pid_smaps_rollup");
+        assert_eq!(smaps_pss(rollup), Some(317 * 1024));
+        assert_eq!(smaps_pss(b"Rss: 12 kB\n"), None);
+    }
+
+    #[test]
+    fn apps_from_cgroups() {
+        let app = |b: &[u8]| cgroup_app(b);
+        assert_eq!(
+            app(include_bytes!("../tests/fixtures/pid_cgroup_scope")).as_deref(),
+            Some("com.google.Chrome")
+        );
+        assert_eq!(
+            app(include_bytes!("../tests/fixtures/pid_cgroup_service")).as_deref(),
+            Some("org.kde.plasma-systemmonitor")
+        );
+        assert_eq!(
+            app(include_bytes!("../tests/fixtures/pid_cgroup_flatpak")).as_deref(),
+            Some("com.discordapp.Discord")
+        );
+        assert_eq!(
+            app(include_bytes!("../tests/fixtures/pid_cgroup_session")),
+            None
+        );
+        assert_eq!(
+            app(b"0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.kalendarac@autostart.service\n")
+                .as_deref(),
+            Some("org.kde.kalendarac")
+        );
+        assert_eq!(
+            app(b"0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam.service\n")
+                .as_deref(),
+            Some("steam")
+        );
+        assert_eq!(app(b"0::/init.scope\n"), None);
+        assert_eq!(app(b"0::/\n"), None);
+        assert_eq!(app(b""), None);
+    }
 
     #[test]
     fn net_dev_interfaces() {
