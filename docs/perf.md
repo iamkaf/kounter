@@ -259,3 +259,28 @@ in: 19/19 checks pass; Processes screen for 30 s, app 0.63%, collector 0.70%.
 
 The app polls kdeglobals' modification time every 2 s while the window is shown and re-reads
 the file only when it changes: a `stat` call, nothing measurable.
+
+## Many processes: against Plasma's System Monitor (2026-12-07)
+
+`tools/freeze-test.py`: System Monitor 6.8.2 on its Processes page (every process, one list)
+and Kounter on its Processes screen in the flat view, side by side at 960×1034 each, with the
+pointer over neither. The script starts idle `sleep` processes in steps, then ends all 10,000
+at once.
+
+System Monitor answers D-Bus on its UI thread, so the script reads a property from it every
+100 ms: a reply that takes longer is time its window was frozen. Kounter answers D-Bus on
+another thread, so for both apps the script also records the CPU time of the UI thread (the
+thread whose id is the process id) every second.
+
+| Processes | System Monitor: longest reply | replies over 100 ms, summed | its UI thread, busiest second | Kounter's UI thread, busiest second | collector, average |
+|---|---|---|---|---|---|
+| 667 | 0.07 s | 0 of 20 s | 9% | 1% | 0.8% |
+| 2,660 | 0.32 s | 2.1 of 30 s | 36% | 1% | 3.2% |
+| 5,661 | 0.61 s | 5.5 of 30 s | 67% | 1% | 5.8% |
+| 10,660 | 0.95 s | 7.3 of 30 s | 78% | 1% | 10.4% |
+| 10,000 exit at once | 6.83 s | 6.8 of 15 s | 100% | 1% | 1.2% |
+
+System Monitor stalls at each refresh, longer the more processes there are, and locks up for
+seconds when many go away at once. Starting 300 short-lived processes a second (10,500 over
+35 s, like a build) did not stall either app, so the script leaves that out. Kounter's
+collector grows with the process count (10% of a core at 10,660, from 0.8%); the app does not.

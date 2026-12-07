@@ -11,53 +11,74 @@
 </p>
 
 A system monitor for KDE Plasma 6 on Wayland: CPU, memory, GPU, network and every process,
-in a desktop app, in panel widgets and in the tray. It is built to cost next to nothing
-while it watches.
+in an app, in panel widgets and in the tray. It stays responsive however many processes you
+run, and costs next to nothing while it watches.
 
 ![The Overview](.github/screenshots/overview.png)
 
-## What's in it
+## Why Kounter
 
-- **One collector for everything.** `kounter-collector` runs as a systemd user service,
-  samples the system once a second and keeps an hour of history. The app, the panel widgets
-  and the tray all ask it over D-Bus, so the system is read once however many views are open.
-- **The app.** An overview with live graphs, a per-thread heat grid and a GPU card, and a
-  Processes screen with tree, flat and apps views, filters, a details pane, and suspend,
-  priority and end-process actions. Built with [GPUI](https://www.gpui.rs/).
-- **Panel widgets you can read from across the room.** One widget per metric, all solid
-  bars the panel's full height: one per CPU thread; memory with a thin swap bar beside it;
-  GPU load (counting the video encoder) beside video memory; download beside upload, where
-  full is the fastest your connection has gone. Each stays in its own color and turns red
-  only past a threshold. Click one for a minute of history, the per-thread grid and the
-  busiest processes. Pure QML.
-- **Tray icons.** `kounter-tray` puts CPU, memory and GPU load in the system tray, for
-  desktops without Plasma's panel.
-- **NVIDIA GPUs** through NVML: load, video memory, encoder, temperature, power, clock, fan,
-  and each process's use of the card.
-- **Settings.** An update rate from 250 ms to 5 s, and an accent color: Kounter's blue, or
-  Plasma's accent, followed as you change it.
+Plasma's System Monitor freezes on its Processes page when a lot of processes are running.
+Kounter doesn't.
 
-![The Processes screen](.github/screenshots/processes.png)
+`tools/freeze-test.py` opens both side by side on their Processes screens, starts thousands
+of idle processes, then ends them all at once:
 
-## What it costs
+| Processes | System Monitor's longest freeze | Time it was frozen | Kounter's UI thread, busiest second |
+|---|---|---|---|
+| 660 (a normal desktop) | 0.07 s | none | 1% of a core |
+| 2,660 | 0.3 s | 2 s of 30 | 1% |
+| 5,660 | 0.6 s | 5 s of 30 | 1% |
+| 10,660 | 1.0 s | 7 s of 30 | 1% |
+| 10,000 exit at once | **6.8 s** | 6.8 s of 15 | 1% |
 
-Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and about 620 processes, at the
-default one-second rate:
+System Monitor does its process bookkeeping on the thread that draws its window, which hit
+78% of a core at 10,660 processes and 100% while they exited. Kounter reads processes in a
+separate collector process (10% of a core at 10,660), and the app only draws what it's sent.
+
+It's also cheap. At the default one-second rate, with about 620 processes:
 
 | | CPU (one core) | Memory |
 |---|---|---|
-| Collector, panel widgets only | 0.07% | 30 MB |
-| Collector and app, window open | 1.3% | 230 MB |
+| Kounter: collector, panel widgets only | 0.07% | 30 MB |
+| Kounter: collector and app, window open | 1.3% | 230 MB |
 | Mission Center, window open | 11.1% | 480 MB |
 
-The collector's memory is mostly NVIDIA's library; without an NVIDIA card it stays at about
-5 MB. [docs/perf.md](docs/perf.md) has every measurement and how it was taken.
+The collector's memory is mostly NVIDIA's library; without an NVIDIA card it's about 5 MB.
+Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
+[docs/perf.md](docs/perf.md) has every measurement and how it was taken.
+
+## Features
+
+- **The app:** live graphs, a heat grid of every CPU thread, and a GPU card.
+- **A Processes screen:** tree, flat and per-app views, filters, a details pane, and
+  suspend, priority and end-process actions.
+- **Panel widgets you can read from across the room:** one per metric, all solid bars.
+  Click one for a minute of history and the busiest processes.
+- **Tray icons:** for desktops without Plasma's panel.
+- **NVIDIA GPUs:** load, video memory, encoder, temperature, power, clock, fan, and each
+  process's share of the card.
+- **Settings:** an update rate from 250 ms to 5 s, and Kounter's blue or Plasma's accent color.
+
+![The Processes screen](.github/screenshots/processes.png)
+
+### The panel widgets
+
+| Widget | Bars |
+|---|---|
+| CPU | one per thread |
+| Memory | memory in use, with a thin bar for swap |
+| GPU | load (counting the video encoder), and video memory |
+| Network | download and upload; full is the fastest your connection has gone |
+
+Each widget stays in its own color and turns red only past a threshold: CPU or memory over
+90%, or the GPU over 85 °C.
 
 ## Install
 
 ### Fedora
 
-Download the RPM from [Releases](https://github.com/iamkaf/kounter/releases) and install it:
+Download the RPM from [Releases](https://github.com/iamkaf/kounter/releases), then:
 
 ```sh
 sudo dnf install ./kounter-*.fc44.x86_64.rpm
@@ -65,8 +86,8 @@ sudo dnf install ./kounter-*.fc44.x86_64.rpm
 
 ### Other distributions
 
-The release archive (`kounter-<version>-x86_64-linux.tar.gz`) has the binaries, built on
-Fedora 44, and an install script that puts everything in `~/.local`:
+The release archive has the binaries (built on Fedora 44) and an install script that puts
+everything in `~/.local`:
 
 ```sh
 tar xf kounter-*-x86_64-linux.tar.gz
@@ -75,12 +96,11 @@ packaging/install.sh
 systemctl --user daemon-reload
 ```
 
-`packaging/install.sh --uninstall` removes it again; `--system` installs into `/usr/local`
-instead (run it with `sudo`).
+`--uninstall` removes it; `--system` installs into `/usr/local` (run it with `sudo`).
 
 ### From source
 
-You need Rust 1.100 or newer and a few libraries. On Fedora:
+You need Rust 1.100 or newer. On Fedora:
 
 ```sh
 sudo dnf install gcc libxcb-devel libxkbcommon-x11-devel wayland-devel fontconfig-devel freetype-devel
@@ -91,29 +111,24 @@ packaging/install.sh
 systemctl --user daemon-reload
 ```
 
-If you prefer `cargo install --locked --git https://github.com/iamkaf/kounter kounter kounter-collector kounter-tray`,
-run `KOUNTER_BIN=~/.cargo/bin packaging/install.sh` from a checkout afterwards: it adds the
-service, the D-Bus activation file, the desktop entries and the panel widget.
+After a `cargo install`, run `KOUNTER_BIN=~/.cargo/bin packaging/install.sh` from a checkout
+to add the service, the desktop entries and the panel widget.
 
-## Use it
+## Use
 
-- **The app:** open Kounter from the launcher. The collector starts by itself the first time
-  anything asks for it. To keep history from the moment you log in, enable it:
-
-  ```sh
-  systemctl --user enable --now kounter-collector
-  ```
-
-- **Panel widgets:** right-click the panel, choose **Add Widgets…** and add **Kounter**.
-  Right-click a widget and choose **Configure** to pick its metric. Add one per metric you
-  want to see.
-- **Tray icons:** start **Kounter Tray Icons** from the launcher, or add it in System
-  Settings → Autostart. `kounter-tray --only cpu,gpu` shows fewer icons.
+- **The app:** open Kounter from the launcher.
+- **History from login:** the collector starts by itself when something first asks for it.
+  To keep history from the moment you log in, run
+  `systemctl --user enable --now kounter-collector`.
+- **Panel widgets:** right-click the panel, choose **Add Widgets…** and add **Kounter**,
+  once per metric. Right-click one and choose **Configure** to pick its metric.
+- **Tray icons:** start **Kounter Tray Icons** from the launcher.
+  `kounter-tray --only cpu,gpu` shows fewer icons.
 - **Keys:** `/` focuses the process filter. On the Processes screen, `Delete` asks to end
-  the selected process and `Enter` confirms; `Escape` backs out.
+  the selected process, `Enter` confirms and `Escape` backs out.
 
-Settings live in `~/.config/kounter/`. What the collector learns, the fastest your network
-has gone, is kept in `~/.local/state/kounter/`.
+Settings are in `~/.config/kounter/`. The fastest your network has gone is in
+`~/.local/state/kounter/`.
 
 ## How it works
 
@@ -126,17 +141,16 @@ has gone, is kept in `~/.local/state/kounter/`.
               /proc · /sys · NVML          the only part that reads the system
 ```
 
-The collector samples on a timer, keeps ring buffers of history, and scans processes only
-while someone looks at them. The app draws what it's sent and stops asking while it's
-minimized.
+The collector samples on a timer and keeps an hour of history. It reads processes only while
+something is showing them. The app stops asking while it's minimized.
 
-Not there yet: AMD and Intel GPUs (the collector is ready for them), the dedicated CPU,
-memory, GPU, disk, network and sensor pages the sidebar lists, and anything that needs root.
+Not there yet: AMD and Intel GPUs, the dedicated CPU, memory, GPU, disk, network and sensor
+pages the sidebar lists, and anything that needs root.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Use the repository's [security policy](./SECURITY.md)
-instead of a public issue for suspected vulnerabilities.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report suspected vulnerabilities through the
+[security policy](./SECURITY.md), not a public issue.
 
 ## License
 
