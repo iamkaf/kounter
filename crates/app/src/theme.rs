@@ -19,6 +19,12 @@ pub fn link() -> u32 {
     }
 }
 
+/// The second line of a pair drawn in one metric's color (write next to read, up next to
+/// down): the same hue, darker, so the two tell apart in a chart and a legend.
+pub fn second(color: u32) -> u32 {
+    mix(color, BG, 0.5)
+}
+
 /// `a` moved `t` (0 to 1) of the way to `b`, per channel.
 pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     let channel = |shift: u32| {
@@ -64,9 +70,16 @@ pub const KBD_LINE: u32 = 0x2C3038;
 /// Kounter's own accent: the CPU series, heat grid and focus rings, unless the system accent
 /// is followed. See [`accent`].
 pub const ACCENT_CPU: u32 = 0x5CC8FF;
-/// The network series; also links, with Kounter's accent.
+/// Links, with Kounter's accent.
 pub const LINK: u32 = 0x9BDCFF;
 pub const ACCENT_GPU: u32 = 0xFFA94D;
+/// Each metric's own color, so a graph says what it is before its label does.
+pub const ACCENT_MEMORY: u32 = 0xB79CFF;
+pub const ACCENT_NETWORK: u32 = 0x4FD8C4;
+pub const ACCENT_DISK: u32 = 0xF58FB8;
+/// A reading near its limit (a hot sensor), and one at it.
+pub const WARM: u32 = 0xFFC861;
+pub const HOT: u32 = 0xFF7A7A;
 pub const OK: u32 = 0x6EE7A8;
 pub const DANGER_BG: u32 = 0x3A1E22;
 pub const DANGER_LINE: u32 = 0x5A2A30;

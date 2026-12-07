@@ -10,8 +10,8 @@
   <a href="https://www.rust-lang.org/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/Rust-1.100-CE422B.svg?variant=secondary&amp;size=sm&amp;font=geist&amp;logo=rust&amp;mode=dark"><img alt="Rust 1.100" src="https://shieldcn.dev/badge/Rust-1.100-CE422B.svg?variant=secondary&amp;size=sm&amp;font=geist&amp;logo=rust&amp;mode=light"></picture></a>
 </p>
 
-A system monitor for KDE Plasma 6 on Wayland: CPU, memory, GPU, network and every process,
-in an app, in panel widgets and in the tray. It stays responsive however many processes you
+A system monitor for KDE Plasma 6 on Wayland: CPU, memory, GPU, disks, network, sensors and
+every process, in an app, in panel widgets and in the tray. It stays responsive however many processes you
 run, and costs next to nothing while it watches.
 
 ![The Overview](.github/screenshots/overview.png)
@@ -50,7 +50,15 @@ Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
 
 ## Features
 
-- **The app:** live graphs, a heat grid of every CPU thread, and a GPU card.
+- **The app:** a page for each part of the machine, each with its busiest processes.
+  - **CPU:** load, clock, temperature, load average, uptime, and a graph per thread.
+  - **Memory:** what's used, cached and free, and swap.
+  - **GPU:** load, video memory, temperature, power and clock.
+  - **Disks:** each drive's reads, writes and how busy it is, and how full each
+    filesystem is.
+  - **Network:** each interface's traffic, totals and addresses.
+  - **Sensors:** every temperature, fan, power and voltage reading the kernel offers, with
+    its recent history.
 - **A Processes screen:** tree, flat and per-app views, filters, a details pane, and
   suspend, priority and end-process actions.
 - **Panel widgets you can read from across the room:** one per metric, all solid bars, in
@@ -61,6 +69,10 @@ Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
 - **Settings:** an update rate from 250 ms to 5 s, and Kounter's blue or Plasma's accent color.
 
 ![The Processes screen](.github/screenshots/processes.png)
+
+![The CPU page](.github/screenshots/cpu.png)
+
+![The Disks page](.github/screenshots/disks.png)
 
 ### The panel widgets
 

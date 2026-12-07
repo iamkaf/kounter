@@ -31,8 +31,10 @@ fn slash_focuses_the_filter_and_then_types(cx: &mut TestAppContext) {
     };
     assert!(!focused(cx));
 
+    // From any page, `/` opens the Processes page with the filter ready.
     cx.simulate_keystrokes("/");
     assert!(focused(cx));
+    assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Processes);
     assert_eq!(cx.read(|cx| view.read(cx).filter_text(cx)), "");
 
     // With the filter focused, `/` is just a character.
@@ -53,6 +55,28 @@ fn sidebar_and_range_respond_to_clicks(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Memory);
     click(cx, "nav Overview");
     assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Overview);
+}
+
+#[gpui::test]
+fn every_page_opens_from_the_sidebar(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    for (name, page) in [
+        ("Processes", Page::Processes),
+        ("CPU", Page::Cpu),
+        ("Memory", Page::Memory),
+        ("GPU", Page::Gpu),
+        ("Disks", Page::Disks),
+        ("Network", Page::Network),
+        ("Sensors", Page::Sensors),
+        ("Settings", Page::Settings),
+        ("Overview", Page::Overview),
+    ] {
+        click(cx, &format!("nav {name}"));
+        assert_eq!(cx.read(|cx| view.read(cx).page()), page);
+    }
+    // A summary card leads to its page.
+    click(cx, "stat Memory");
+    assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Memory);
 }
 
 #[gpui::test]
@@ -142,7 +166,7 @@ fn tree_expands_and_views_switch(cx: &mut TestAppContext) {
     click(cx, "toggle 10");
     assert_eq!(rows(cx), vec![10, 20]);
 
-    click(cx, "back");
+    click(cx, "nav Overview");
     assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Overview);
 }
 

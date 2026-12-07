@@ -100,7 +100,7 @@ pub fn run() {
     };
     report("bus name claimed");
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(Assets)
         .run(move |cx: &mut App| {
             report("platform ready");
             gpui_component::init(cx);
@@ -131,4 +131,36 @@ pub fn run() {
                 }
             }
         });
+}
+
+gpui_kit_assets::icon_assets!(
+    Icons,
+    [
+        ListTree,
+        Gpu,
+        Thermometer,
+        Fan,
+        Zap,
+        Activity,
+        Wifi,
+        EthernetPort
+    ]
+);
+
+/// The icons gpui-component brings, and the few more Kounter's pages use.
+pub struct Assets;
+
+impl gpui::AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match Icons.load(path)? {
+            Some(icon) => Ok(Some(icon)),
+            None => gpui_kit_assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<gpui::SharedString>> {
+        let mut all = Icons.list(path)?;
+        all.extend(gpui_kit_assets::Assets.list(path)?);
+        Ok(all)
+    }
 }

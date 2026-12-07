@@ -1,6 +1,7 @@
 //! The Processes screen: the table and its filters, and the details pane with the actions.
 
-use super::{DASH, Kounter, Page, card, label, mono};
+use super::kit::{DASH, card, label, mono};
+use super::{Kounter, sidebar_width};
 use crate::actions::{self, PRIORITIES, Signal};
 use crate::client::Detail;
 use crate::format;
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant};
 const GRACE: Duration = Duration::from_secs(3);
 const ROW_HEIGHT: f32 = 36.;
 /// The details pane's width.
-const PANE_WIDTH: f32 = 360.;
+const PANE_WIDTH: f32 = 328.;
 
 /// The rows of the process table, and how they're laid out.
 pub struct ProcessTable {
@@ -38,6 +39,8 @@ pub struct ProcessTable {
     pub(super) selected: Option<u32>,
     /// A list has arrived at least once.
     loaded: bool,
+    /// The name column takes what the others leave.
+    name_width: f32,
 }
 
 impl ProcessTable {
@@ -58,6 +61,7 @@ impl ProcessTable {
             hold: false,
             selected: None,
             loaded: false,
+            name_width: column_width(Col::Name),
         }
     }
 
@@ -146,13 +150,13 @@ pub(super) fn reselect(
 
 fn column_width(c: Col) -> f32 {
     match c {
-        Col::Name => 300.,
-        Col::Pid => 84.,
-        Col::Cpu => 84.,
-        Col::Memory => 96.,
-        Col::Gpu => 64.,
-        Col::Disk => 100.,
-        Col::Threads => 80.,
+        Col::Name => 220.,
+        Col::Pid => 76.,
+        Col::Cpu => 76.,
+        Col::Memory => 90.,
+        Col::Gpu => 62.,
+        Col::Disk => 96.,
+        Col::Threads => 76.,
     }
 }
 
@@ -177,8 +181,13 @@ impl TableDelegate for ProcessTable {
             }
             _ => ColumnSort::Default,
         };
+        let width = if c == Col::Name {
+            self.name_width
+        } else {
+            column_width(c)
+        };
         Column::new(c.label(), c.label())
-            .width(px(column_width(c)))
+            .width(px(width))
             .min_width(px(if c == Col::Name { 160. } else { 56. }))
             .sort(sort)
             .p_0()
@@ -262,24 +271,33 @@ impl TableDelegate for ProcessTable {
             .px(px(12.))
             .text_size(px(13.))
             .when(exited, |d| d.opacity(0.45));
-        let number = |d: Div| d.font_family(MONO);
+        let number = |d: Div| d;
         match Col::ALL[col_ix] {
             Col::Name => {
-                let indent = 6. + f32::from(row.depth) * 22.;
+                let indent = 4. + f32::from(row.depth) * 20.;
                 let pid = row.pid;
                 let disclosure = div()
                     .id(("toggle", pid))
                     .debug_selector(move || format!("toggle {pid}"))
-                    .w(px(10.))
+                    .w(px(16.))
                     .h_full()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .text_size(px(10.))
+                    .justify_center()
+                    .rounded(px(4.))
                     .text_color(hsla(MUTED))
                     .when(row.children > 0, |d| {
                         d.cursor_pointer()
-                            .child(if row.expanded { "▾" } else { "▸" })
+                            .hover(|s| s.text_color(hsla(TEXT)))
+                            .child(
+                                Icon::new(if row.expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .with_size(px(13.)),
+                            )
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |state, _, _, cx| {
@@ -293,7 +311,8 @@ impl TableDelegate for ProcessTable {
                 let app = (self.opts.view == View::Apps && row.depth == 0 && !p.app.is_empty())
                     .then(|| p.app.clone());
                 cell.pl(px(indent))
-                    .gap(px(6.))
+                    .font_features(super::kit::words())
+                    .gap(px(4.))
                     .child(disclosure)
                     .child(
                         div()
@@ -483,8 +502,8 @@ fn styled_button(
     div()
         .id(id)
         .debug_selector(move || selector.clone())
-        .h(px(34.))
-        .px(px(14.))
+        .h(px(32.))
+        .px(px(12.))
         .flex()
         .items_center()
         .rounded(CONTROL_RADIUS)
@@ -510,7 +529,7 @@ fn tile(name: &'static str, value: String) -> Div {
         .min_w_0()
         .child(label(name).text_size(px(11.)))
         .child(
-            mono()
+            div()
                 .text_size(px(15.))
                 .font_weight(FontWeight::MEDIUM)
                 .truncate()
@@ -519,46 +538,26 @@ fn tile(name: &'static str, value: String) -> Div {
 }
 
 impl Kounter {
-    /// The title bar's left side on this screen.
-    pub(super) fn processes_heading(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let counts = self
-            .data
-            .summary
-            .as_ref()
-            .and_then(|s| Some((s.processes?, s.threads?)))
-            .map(|(p, t)| format!("{p} · {} threads", format::grouped(u64::from(t))))
-            .unwrap_or_default();
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(
-                div()
-                    .id("back")
-                    .debug_selector(|| "back".to_owned())
-                    .flex()
-                    .p(px(2.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .text_color(hsla(MUTED))
-                    .hover(|s| s.text_color(hsla(TEXT)))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.go(Page::Overview, window, cx)),
-                    )
-                    .child(Icon::new(IconName::ChevronLeft).with_size(px(18.))),
-            )
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Processes"),
-            )
-            .child(
-                mono()
-                    .text_size(px(12.))
-                    .text_color(hsla(MUTED))
-                    .child(counts),
-            )
+    /// Give the name column whatever width the window leaves it.
+    pub(super) fn fit_columns(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let others: f32 = Col::ALL
+            .iter()
+            .filter(|&&c| c != Col::Name)
+            .map(|&c| column_width(c))
+            .sum();
+        // The sidebar's border, and room for the table's scrollbar.
+        let free = f32::from(window.viewport_size().width)
+            - sidebar_width(window)
+            - PANE_WIDTH
+            - others
+            - 14.;
+        let width = free.max(column_width(Col::Name)).floor();
+        self.table.update(cx, |t, cx| {
+            if t.delegate().name_width != width {
+                t.delegate_mut().name_width = width;
+                t.refresh(cx);
+            }
+        });
     }
 
     pub(super) fn processes_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -572,10 +571,22 @@ impl Kounter {
                 opts.sort.column.label().to_owned()
             }
         );
+        let counts = self
+            .data
+            .summary
+            .as_ref()
+            .and_then(|s| Some((s.processes?, s.threads?)))
+            .map(|(p, t)| {
+                format!(
+                    "{p} processes, {} threads · ",
+                    format::grouped(u64::from(t))
+                )
+            })
+            .unwrap_or_default();
         let status = if table.held() {
-            format!("{sort} · paused while the pointer is over the list")
+            format!("{counts}{sort} · paused under the pointer")
         } else {
-            format!("{sort} · updates pause while hovering")
+            format!("{counts}{sort}")
         };
         let views = View::ALL.map(|view| {
             chip(view.label(), view.label(), opts.view == view).on_click(cx.listener(
@@ -663,7 +674,7 @@ impl Kounter {
             .overflow_y_scroll()
             .border_l_1()
             .border_color(hsla(LINE_SOFT))
-            .p(px(20.))
+            .p(px(16.))
             .flex()
             .flex_col()
             .gap(px(16.));
@@ -750,7 +761,7 @@ impl Kounter {
                     .flex()
                     .justify_between()
                     .child(label("CPU · last 60 s"))
-                    .child(mono().text_size(px(12.)).child(format::percent(d.cpu))),
+                    .child(div().text_size(px(12.)).child(format::percent(d.cpu))),
             )
             .child(
                 div().h(px(48.)).child(
@@ -975,6 +986,7 @@ impl Kounter {
 
 fn heading(name: String, subtitle: String) -> Div {
     div()
+        .font_features(super::kit::words())
         .flex()
         .flex_col()
         .gap(px(4.))
@@ -986,7 +998,7 @@ fn heading(name: String, subtitle: String) -> Div {
                 .child(name),
         )
         .child(
-            mono()
+            div()
                 .text_size(px(12.))
                 .text_color(hsla(MUTED))
                 .child(subtitle),

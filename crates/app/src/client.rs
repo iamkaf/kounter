@@ -4,7 +4,10 @@
 //! appends each tick's summary; when it misses a tick (the window was hidden, the collector
 //! restarted) it fetches the hour again.
 
-use kounter_proto::{KounterProxy, ProcessInfo, detail, metric, sort, summary};
+use kounter_proto::{
+    DiskInfo, FilesystemInfo, InterfaceInfo, KounterProxy, ProcessInfo, SensorInfo, detail, metric,
+    summary,
+};
 use std::collections::{HashMap, VecDeque};
 use zbus::OwnedVariant;
 
@@ -34,10 +37,20 @@ pub struct Summary {
     pub cpu_temp: Option<f64>,
     pub mem_used: u64,
     pub mem_total: u64,
+    /// Memory nothing uses; between this and `mem_used` lies cache.
+    pub mem_free: Option<u64>,
     pub swap_used: u64,
     pub swap_total: u64,
     pub net_down: Option<f64>,
     pub net_up: Option<f64>,
+    /// The fastest download and upload seen on this machine.
+    pub net_peak: Option<(f64, f64)>,
+    pub disk_read: Option<f64>,
+    pub disk_write: Option<f64>,
+    /// The 1, 5 and 15 minute load averages.
+    pub load: Option<[f64; 3]>,
+    /// Seconds since boot.
+    pub uptime: Option<u64>,
     pub processes: Option<u32>,
     pub threads: Option<u32>,
     pub collector_cpu: f64,
@@ -87,10 +100,23 @@ impl Summary {
             cpu_temp: f64(summary::CPU_TEMP),
             mem_used: u64(summary::MEM_USED).unwrap_or(0),
             mem_total: u64(summary::MEM_TOTAL).unwrap_or(0),
+            mem_free: u64(summary::MEM_FREE),
             swap_used: u64(summary::SWAP_USED).unwrap_or(0),
             swap_total: u64(summary::SWAP_TOTAL).unwrap_or(0),
             net_down: f64(summary::NET_DOWN),
             net_up: f64(summary::NET_UP),
+            net_peak: f64(summary::NET_PEAK_DOWN).zip(f64(summary::NET_PEAK_UP)),
+            disk_read: f64(summary::DISK_READ),
+            disk_write: f64(summary::DISK_WRITE),
+            load: match (
+                f64(summary::LOAD_1),
+                f64(summary::LOAD_5),
+                f64(summary::LOAD_15),
+            ) {
+                (Some(a), Some(b), Some(c)) => Some([a, b, c]),
+                _ => None,
+            },
+            uptime: u64(summary::UPTIME),
             processes: u32(summary::PROCESSES),
             threads: u32(summary::THREADS),
             collector_cpu: f64(summary::COLLECTOR_CPU).unwrap_or(0.0),
@@ -109,6 +135,24 @@ impl Summary {
                 clock_mhz: f64(summary::GPU_CLOCK_MHZ),
                 fan: f64(summary::GPU_FAN),
             }),
+        }
+    }
+
+    /// Cache the kernel gives back when asked: neither used nor free.
+    pub fn mem_cache(&self) -> Option<u64> {
+        let free = self.mem_free?;
+        Some(
+            self.mem_total
+                .saturating_sub(self.mem_used)
+                .saturating_sub(free),
+        )
+    }
+
+    pub fn swap_percent(&self) -> f64 {
+        if self.swap_total == 0 {
+            0.0
+        } else {
+            self.swap_used as f64 * 100.0 / self.swap_total as f64
         }
     }
 
@@ -133,7 +177,11 @@ impl Series {
     }
 
     fn push(&mut self, v: f64) {
-        if self.0.len() == HISTORY_LEN {
+        self.push_capped(v, HISTORY_LEN);
+    }
+
+    fn push_capped(&mut self, v: f64, cap: usize) {
+        while self.0.len() >= cap {
             self.0.pop_front();
         }
         self.0.push_back(v as f32);
@@ -147,6 +195,11 @@ impl Series {
 
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// The newest value.
+    pub fn latest(&self) -> Option<f32> {
+        self.0.back().copied()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -181,17 +234,82 @@ pub struct Data {
     pub summary: Option<Summary>,
     pub cpu: Series,
     pub mem: Series,
+    pub swap: Series,
     pub net_down: Series,
     pub net_up: Series,
-    /// GPU load; stays empty without a GPU.
+    pub disk_read: Series,
+    pub disk_write: Series,
+    /// GPU load and video memory, percent; stay empty without a GPU.
     pub gpu: Series,
+    pub gpu_mem: Series,
     pub threads: Vec<f64>,
-    /// The processes the current page asked for, by CPU use.
+    /// Each hardware thread's load. Filled from the collector's history when the CPU page
+    /// asks (see [`Want::thread_history`]), then from each tick.
+    pub thread_history: Vec<Series>,
+    /// `thread_history` holds the collector's history, not just the ticks since some point.
+    pub thread_history_full: bool,
+    /// The processes the current page asked for.
     pub processes: Vec<ProcessInfo>,
+    /// What the Disks, Network and Sensors pages show, as of the last tick they were open.
+    pub disks: Vec<DiskInfo>,
+    pub filesystems: Vec<FilesystemInfo>,
+    pub interfaces: Vec<InterfaceInfo>,
+    pub sensors: Vec<SensorInfo>,
+    /// Recent readings of each disk (read, write), interface (down, up) and sensor, kept
+    /// while their page is open.
+    pub recent: Recent,
     /// The selected process, as of the last tick.
     pub detail: Option<Detail>,
     /// The process the last detail reply was about (`detail` is `None` if it had exited).
     pub detail_pid: Option<u32>,
+}
+
+/// Short histories of things the collector doesn't keep histories of, by name. Only
+/// consecutive ticks are kept together: after a gap they start over.
+#[derive(Debug, Clone, Default)]
+pub struct Recent {
+    last_seq: Option<u64>,
+    pairs: HashMap<String, (Series, Series)>,
+    singles: HashMap<String, Series>,
+}
+
+/// How many readings [`Recent`] keeps of each.
+pub const RECENT_LEN: usize = 240;
+
+impl Recent {
+    /// Start a tick's readings; forgets everything after a gap.
+    pub fn begin(&mut self, seq: u64) -> bool {
+        if self.last_seq == Some(seq) {
+            return false;
+        }
+        if self.last_seq.is_none_or(|last| last + 1 != seq) {
+            self.pairs.clear();
+            self.singles.clear();
+        }
+        self.last_seq = Some(seq);
+        true
+    }
+
+    pub fn push_pair(&mut self, key: &str, a: f64, b: f64) {
+        let (x, y) = self.pairs.entry(key.to_owned()).or_default();
+        x.push_capped(a, RECENT_LEN);
+        y.push_capped(b, RECENT_LEN);
+    }
+
+    pub fn push(&mut self, key: &str, v: f64) {
+        self.singles
+            .entry(key.to_owned())
+            .or_default()
+            .push_capped(v, RECENT_LEN);
+    }
+
+    pub fn pair(&self, key: &str) -> Option<&(Series, Series)> {
+        self.pairs.get(key)
+    }
+
+    pub fn single(&self, key: &str) -> Option<&Series> {
+        self.singles.get(key)
+    }
 }
 
 /// `ProcessDetail()`, decoded.
@@ -305,31 +423,63 @@ pub struct Want {
     pub last_seq: Option<u64>,
     /// The tick of the last summary applied: the history held is at that rate.
     pub last_tick: Option<u32>,
-    /// Which processes to fetch, by CPU use.
+    /// Which processes to fetch.
     pub processes: Processes,
     pub filter: String,
     /// The process to fetch details of.
     pub detail: Option<u32>,
+    /// Each hardware thread's history, for the CPU page.
+    pub thread_history: bool,
+    pub disks: bool,
+    pub interfaces: bool,
+    pub sensors: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Processes {
     #[default]
     None,
-    /// The busiest few.
-    Top(u32),
+    /// The busiest few, by a [`kounter_proto::sort`] key.
+    Top(u32, &'static str),
+    /// All of them, by CPU use.
     All,
 }
 
 /// One tick's replies.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Update {
     summary: Summary,
-    history: Option<[Vec<f64>; 5]>,
+    history: Option<History>,
     threads: Vec<f64>,
+    thread_history: Option<Vec<Vec<f64>>>,
     processes: Option<Vec<ProcessInfo>>,
     /// The process asked about, and its details unless it is gone.
     detail: Option<(u32, Option<Detail>)>,
+    disks: Option<(Vec<DiskInfo>, Vec<FilesystemInfo>)>,
+    interfaces: Option<Vec<InterfaceInfo>>,
+    sensors: Option<Vec<SensorInfo>>,
+}
+
+/// The collector's hour of each graphed metric.
+#[derive(Debug, Default)]
+struct History {
+    cpu: Vec<f64>,
+    mem: Vec<f64>,
+    swap: Vec<f64>,
+    net_down: Vec<f64>,
+    net_up: Vec<f64>,
+    disk_read: Vec<f64>,
+    disk_write: Vec<f64>,
+    gpu: Vec<f64>,
+    gpu_mem: Vec<f64>,
+}
+
+/// A reply from a method an older collector may not have: empty if it doesn't.
+fn optional<T: Default>(reply: zbus::Result<T>) -> zbus::Result<T> {
+    match reply {
+        Err(zbus::Error::MethodError(..)) | Err(zbus::Error::FDO(_)) => Ok(T::default()),
+        other => other,
+    }
 }
 
 /// Ask the collector for what `want` needs. Runs off the main thread.
@@ -338,48 +488,103 @@ pub async fn fetch(proxy: KounterProxy<'static>, want: Want) -> zbus::Result<Upd
     // A gap in `seq` (or a restarted collector counting from zero) means the local history
     // has holes: take the collector's whole hour instead.
     // So does a new tick: the local history is at the old rate.
-    let history = if want
+    let refetch = want
         .last_seq
         .is_none_or(|last| summary.seq != last + 1 && summary.seq != last)
-        || want.last_tick != Some(summary.tick_ms)
-    {
+        || want.last_tick != Some(summary.tick_ms);
+    let history = if refetch {
         let secs = HISTORY_SECS;
-        Some([
-            proxy.history(metric::CPU, secs).await?,
-            proxy.history(metric::MEMORY, secs).await?,
-            proxy.history(metric::NET_DOWN, secs).await?,
-            proxy.history(metric::NET_UP, secs).await?,
-            if summary.gpu.is_some() {
-                proxy.history(metric::GPU, secs).await?
+        let gpu = summary.gpu.is_some();
+        let of = |m| proxy.history(m, secs);
+        Some(History {
+            cpu: of(metric::CPU).await?,
+            mem: of(metric::MEMORY).await?,
+            swap: of(metric::SWAP).await?,
+            net_down: of(metric::NET_DOWN).await?,
+            net_up: of(metric::NET_UP).await?,
+            disk_read: optional(of(metric::DISK_READ).await)?,
+            disk_write: optional(of(metric::DISK_WRITE).await)?,
+            gpu: if gpu {
+                of(metric::GPU).await?
             } else {
                 Vec::new()
             },
-        ])
+            gpu_mem: if gpu {
+                of(metric::GPU_MEMORY).await?
+            } else {
+                Vec::new()
+            },
+        })
     } else {
         None
     };
     let threads = proxy.per_thread_load().await?;
-    let limit = match want.processes {
-        Processes::None => None,
-        Processes::Top(n) => Some(n),
-        Processes::All => Some(0),
-    };
-    let processes = match limit {
-        Some(limit) => Some(proxy.processes(sort::CPU, &want.filter, limit).await?),
-        None => None,
-    };
-    let detail = match want.detail {
-        Some(pid) => Some((pid, detail(&proxy, pid).await?)),
-        None => None,
-    };
-    Ok(Update {
+    let mut update = Update {
         summary,
         history,
-        threads,
-        processes,
-        detail,
-    })
+        ..Update::default()
+    };
+    page_extras(&proxy, &want, threads.len(), &mut update).await?;
+    update.threads = threads;
+    Ok(update)
 }
+
+/// What a page shows besides the summary and the graphs' history: for showing a page as soon
+/// as it is opened, between ticks. Apply with [`Data::apply_page`].
+pub async fn fetch_page(proxy: KounterProxy<'static>, want: Want) -> zbus::Result<Update> {
+    let threads = if want.thread_history {
+        proxy.per_thread_load().await?.len()
+    } else {
+        0
+    };
+    let mut update = Update::default();
+    page_extras(&proxy, &want, threads, &mut update).await?;
+    Ok(update)
+}
+
+async fn page_extras(
+    proxy: &KounterProxy<'static>,
+    want: &Want,
+    threads: usize,
+    u: &mut Update,
+) -> zbus::Result<()> {
+    if want.thread_history {
+        let mut all = Vec::with_capacity(threads);
+        for i in 0..threads {
+            let name = format!("{}{i}", metric::CPU_THREAD_PREFIX);
+            all.push(proxy.history(&name, THREAD_HISTORY_SECS).await?);
+        }
+        u.thread_history = Some(all);
+    }
+    u.processes = match want.processes {
+        Processes::None => None,
+        Processes::Top(n, by) => Some(proxy.processes(by, &want.filter, n).await?),
+        Processes::All => Some(
+            proxy
+                .processes(kounter_proto::sort::CPU, &want.filter, 0)
+                .await?,
+        ),
+    };
+    if let Some(pid) = want.detail {
+        u.detail = Some((pid, detail(proxy, pid).await?));
+    }
+    if want.disks {
+        u.disks = Some((
+            optional(proxy.disks().await)?,
+            optional(proxy.filesystems().await)?,
+        ));
+    }
+    if want.interfaces {
+        u.interfaces = Some(optional(proxy.interfaces().await)?);
+    }
+    if want.sensors {
+        u.sensors = Some(optional(proxy.sensors().await)?);
+    }
+    Ok(())
+}
+
+/// How much of each hardware thread's history the CPU page shows.
+pub const THREAD_HISTORY_SECS: u32 = 60;
 
 /// One process's details; `None` if it is gone.
 pub async fn detail(proxy: &KounterProxy<'static>, pid: u32) -> zbus::Result<Option<Detail>> {
@@ -410,21 +615,82 @@ impl Data {
         samples(seconds, self.last_tick().unwrap_or(1000))
     }
 
+    /// Take what [`fetch_page`] fetched: the page's lists, not the graphs.
+    pub fn apply_page(&mut self, u: Update) {
+        let tick = self.last_tick().unwrap_or(1000);
+        if let Some(all) = &u.thread_history {
+            self.set_thread_history(all, tick);
+        }
+        if let Some(processes) = u.processes {
+            self.processes = processes;
+        }
+        if let Some((pid, detail)) = u.detail {
+            self.set_detail(pid, detail);
+        }
+        if let Some((disks, filesystems)) = u.disks {
+            self.disks = disks;
+            self.filesystems = filesystems;
+        }
+        if let Some(interfaces) = u.interfaces {
+            self.interfaces = interfaces;
+        }
+        if let Some(sensors) = u.sensors {
+            self.sensors = sensors;
+        }
+    }
+
+    fn set_thread_history(&mut self, all: &[Vec<f64>], tick_ms: u32) {
+        let len = samples(THREAD_HISTORY_SECS, tick_ms);
+        self.thread_history = all
+            .iter()
+            .map(|h| {
+                let mut series = Series::default();
+                series.replace(&h[h.len().saturating_sub(len)..]);
+                series
+            })
+            .collect();
+        self.thread_history_full = true;
+    }
+
     pub fn apply(&mut self, u: Update) {
         let s = &u.summary;
-        if let Some([cpu, mem, down, up, gpu]) = &u.history {
-            self.cpu.replace(cpu);
-            self.mem.replace(mem);
-            self.net_down.replace(down);
-            self.net_up.replace(up);
-            self.gpu.replace(gpu);
-        } else if self.last_seq() != Some(s.seq) {
+        let new_tick = self.last_seq() != Some(s.seq);
+        if let Some(h) = &u.history {
+            self.cpu.replace(&h.cpu);
+            self.mem.replace(&h.mem);
+            self.swap.replace(&h.swap);
+            self.net_down.replace(&h.net_down);
+            self.net_up.replace(&h.net_up);
+            self.disk_read.replace(&h.disk_read);
+            self.disk_write.replace(&h.disk_write);
+            self.gpu.replace(&h.gpu);
+            self.gpu_mem.replace(&h.gpu_mem);
+            // The threads' history is now older than the rest; fetch it again when shown.
+            self.thread_history_full = false;
+        } else if new_tick {
             self.cpu.push(s.cpu);
             self.mem.push(s.mem_percent());
+            self.swap.push(s.swap_percent());
             self.net_down.push(s.net_down.unwrap_or(0.0));
             self.net_up.push(s.net_up.unwrap_or(0.0));
+            self.disk_read.push(s.disk_read.unwrap_or(0.0));
+            self.disk_write.push(s.disk_write.unwrap_or(0.0));
             if let Some(gpu) = &s.gpu {
                 self.gpu.push(gpu.load);
+                self.gpu_mem.push(match (gpu.mem_used, gpu.mem_total) {
+                    (Some(used), Some(total)) if total > 0 => used as f64 * 100.0 / total as f64,
+                    _ => 0.0,
+                });
+            }
+        }
+        let thread_len = samples(THREAD_HISTORY_SECS, s.tick_ms);
+        if let Some(all) = &u.thread_history {
+            self.set_thread_history(all, s.tick_ms);
+        } else if new_tick {
+            self.thread_history
+                .resize_with(u.threads.len(), Series::default);
+            for (series, &load) in self.thread_history.iter_mut().zip(&u.threads) {
+                series.push_capped(load, thread_len);
             }
         }
         self.threads = u.threads;
@@ -433,6 +699,32 @@ impl Data {
         }
         if let Some((pid, detail)) = u.detail {
             self.set_detail(pid, detail);
+        }
+        let fresh = self.recent.begin(s.seq);
+        if let Some((disks, filesystems)) = u.disks {
+            if fresh {
+                for d in &disks {
+                    self.recent.push_pair(&d.name, d.read, d.write);
+                }
+            }
+            self.disks = disks;
+            self.filesystems = filesystems;
+        }
+        if let Some(interfaces) = u.interfaces {
+            if fresh {
+                for i in &interfaces {
+                    self.recent.push_pair(&i.name, i.down, i.up);
+                }
+            }
+            self.interfaces = interfaces;
+        }
+        if let Some(sensors) = u.sensors {
+            if fresh {
+                for sensor in &sensors {
+                    self.recent.push(&sensor.id, sensor.value);
+                }
+            }
+            self.sensors = sensors;
         }
         self.status = Status::Running;
         self.summary = Some(u.summary);
@@ -448,12 +740,15 @@ mod tests {
             summary: Summary {
                 seq,
                 cpu,
+                tick_ms: 1000,
                 ..Summary::default()
             },
-            history: history.map(|h| [h.clone(), h.clone(), h.clone(), h.clone(), h]),
+            history: history.map(|h| History {
+                cpu: h,
+                ..History::default()
+            }),
             threads: vec![cpu],
-            processes: None,
-            detail: None,
+            ..Update::default()
         }
     }
 
@@ -468,6 +763,30 @@ mod tests {
         d.apply(update(6, 4.0, None));
         assert_eq!(d.cpu.len(), 4);
         assert_eq!(d.status, Status::Running);
+    }
+
+    #[test]
+    fn thread_history_follows_the_ticks() {
+        let mut d = Data::default();
+        d.apply(update(1, 10.0, Some(vec![])));
+        d.apply(update(2, 20.0, None));
+        d.apply(update(3, 30.0, None));
+        assert_eq!(d.thread_history.len(), 1);
+        assert_eq!(d.thread_history[0].last(5), vec![10.0, 20.0, 30.0]);
+        assert!(!d.thread_history_full);
+    }
+
+    #[test]
+    fn recent_readings_start_over_after_a_gap() {
+        let mut r = Recent::default();
+        assert!(r.begin(1));
+        r.push("a", 1.0);
+        assert!(!r.begin(1));
+        assert!(r.begin(2));
+        r.push("a", 2.0);
+        assert_eq!(r.single("a").map(|s| s.last(5)), Some(vec![1.0, 2.0]));
+        assert!(r.begin(5));
+        assert!(r.single("a").is_none());
     }
 
     #[test]

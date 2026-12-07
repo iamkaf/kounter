@@ -284,3 +284,52 @@ System Monitor stalls at each refresh, longer the more processes there are, and 
 seconds when many go away at once. Starting 300 short-lived processes a second (10,500 over
 35 s, like a build) did not stall either app, so the script leaves that out. Kounter's
 collector grows with the process count (10% of a core at 10,660, from 0.8%); the app does not.
+
+## Disks, filesystems, interfaces and sensors (2026-12-07)
+
+New readings: `MemFree`, load averages and uptime in `Summary()`; disk read and write rates
+(with history); and `Disks()`, `Filesystems()`, `Interfaces()` and `Sensors()`.
+
+| What | Before | After |
+|---|---|---|
+| Collector, widgets only (`--measure 30`, two runs) | 0.078%, 0.069% | 0.092%, 0.080% |
+| Collector, app open (~670 processes) | 0.839%, 0.837% | 0.790%, 0.884% |
+| RSS | 29–31 MB | 30–31 MB |
+
+The differences are within run-to-run noise. Each tick now also reads `/proc/diskstats`
+(7.3 µs) and `/proc/loadavg` (1.1 µs), both held open; uptime comes from
+`clock_gettime(CLOCK_BOOTTIME)`, the clock `/proc/uptime` reads, so there's no file.
+
+Read when called, so they cost nothing while nobody asks:
+
+| Call | In process | Over D-Bus (`busctl`, best of 8) |
+|---|---|---|
+| `Summary()`, for scale | | 2.8 ms (mostly starting `busctl`) |
+| `Filesystems()`: `mountinfo`, 4 filesystems, a `statvfs` each | 0.13–0.18 ms | 2.7 ms |
+| `Sensors()`: 12 hwmon inputs and the GPU's 2 | 4.4–21.5 ms (first call 9–29 ms, finding the chips) | 13.1 ms |
+
+- Almost all of `Sensors()` is four inputs waiting on hardware: the NVMe drive's two
+  temperatures (an admin command each, about 1.3 ms) and the two DDR5 modules' (`spd5118`,
+  I²C, about 1.5 ms each). The other inputs take 1–4 µs. The four slow reads use about
+  0.26 ms of CPU; the rest is waiting, and it varies with what else is on the bus.
+- So `Sensors()` doesn't hold the collector's lock: the sampler never waits for a sensor.
+  The inputs are found once and held open; the hwmon tree is walked again every 60 s (for
+  chips that appear later) or when an input stops reading.
+- The GPU's temperature and power in `Sensors()` are the last tick's NVML readings, not new
+  calls.
+
+### Disks and interfaces on every page
+
+The app asks for `Disks()` and `Interfaces()` on every tick, whatever the page, so each
+disk's and interface's graph is already drawn when its page opens. `Sensors()` stays on the
+Sensors page. Measured on a private bus with the release collector, calling the methods with
+`busctl` once a second for 30 s and reading the collector's CPU time from
+`/proc/[pid]/schedstat`:
+
+| Calls each second | Run 1 | Run 2 |
+|---|---|---|
+| `Summary()` | 0.091% | 0.094% |
+| `Summary()`, `Disks()`, `Interfaces()` | 0.086% | 0.083% |
+
+No difference beyond noise. Over D-Bus, `Disks()` and `Interfaces()` take 2.7–2.8 ms with
+`busctl` (best of 8), the same as `Summary()`: almost all of it is starting `busctl`.

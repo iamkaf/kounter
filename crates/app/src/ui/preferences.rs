@@ -1,7 +1,8 @@
 //! The Settings page: the collector's update rate and the accent color.
 
+use super::Kounter;
+use super::kit::{self, card, card_title, label, mono};
 use super::processes::chip_frame;
-use super::{Kounter, card, card_title, label, mono};
 use crate::settings::{self, Accent};
 use crate::theme::*;
 use gpui::prelude::FluentBuilder as _;
@@ -18,12 +19,13 @@ const TICKS: [(u32, &str); 5] = [
 
 impl Kounter {
     pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(GAP)
-            .p(PAGE_PADDING)
+        kit::page()
             .max_w(px(760.))
+            .child(kit::page_head(
+                "Settings",
+                "Kept in ~/.config/kounter/",
+                None,
+            ))
             .child(self.rate_card(cx))
             .child(self.accent_card(cx))
             .child(about_card())
@@ -181,9 +183,10 @@ fn about_card() -> impl IntoElement {
     };
     section("About", "Kounter, a system monitor for KDE Plasma.")
         .child(row("Version", mono().child(env!("CARGO_PKG_VERSION"))))
-        .child(row("Settings", mono().child("~/.config/kounter/")))
         .child(row(
             "Panel widget",
-            div().child("Right-click it and choose Configure."),
+            div()
+                .font_features(kit::words())
+                .child("Right-click it and choose Configure."),
         ))
 }

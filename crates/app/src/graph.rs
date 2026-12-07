@@ -16,6 +16,8 @@ pub struct Graph {
     pub grid: Option<Hsla>,
     /// The value at the top edge. `None` scales to the largest value shown.
     pub max: Option<f32>,
+    /// The value at the bottom edge.
+    pub min: f32,
     /// The smallest top edge when scaling, so a quiet line stays near the bottom.
     pub min_max: f32,
 }
@@ -28,6 +30,7 @@ impl Graph {
             fill: 0.0,
             grid: None,
             max: Some(100.0),
+            min: 0.0,
             min_max: 1.0,
         }
     }
@@ -51,6 +54,19 @@ impl Graph {
     pub fn auto_scale(mut self, min_max: f32) -> Self {
         self.max = None;
         self.min_max = min_max;
+        self
+    }
+
+    /// The value at the top edge.
+    pub fn max(mut self, max: f32) -> Self {
+        self.max = Some(max);
+        self
+    }
+
+    /// Show `min` to `max` rather than from zero: for readings that never get near zero.
+    pub fn span(mut self, min: f32, max: f32) -> Self {
+        self.min = min;
+        self.max = Some(max);
         self
     }
 
@@ -122,11 +138,15 @@ impl Graph {
                 // Headroom so the peak doesn't touch the top edge.
                 * 1.15
         });
-        let max = if max > 0.0 { max } else { 1.0 };
+        let range = if max - self.min > 0.0 {
+            max - self.min
+        } else {
+            1.0
+        };
         // Half the line width keeps the stroke inside the bounds at 0 and at max.
         let inset = f32::from(self.line_width) / 2.0;
         let y = |v: f32| {
-            let t = (v / max).clamp(0.0, 1.0);
+            let t = ((v - self.min) / range).clamp(0.0, 1.0);
             bounds.top() + px(inset + (height - 2.0 * inset) * (1.0 - t))
         };
         let step = width / (slots - 1) as f32;
@@ -145,6 +165,22 @@ impl Graph {
         }
         out
     }
+}
+
+/// A round top for an axis that shows `values`: 1, 1.5, 2, 3, 5 or 7.5 times a power of ten, at least
+/// `floor`, with a little headroom so the peak doesn't touch the top edge.
+pub fn nice_max(values: impl IntoIterator<Item = f32>, floor: f32) -> f32 {
+    let peak = values.into_iter().fold(floor, f32::max) * 1.1;
+    if !peak.is_finite() || peak <= 0.0 {
+        return floor.max(1.0);
+    }
+    let power = 10f32.powf(peak.log10().floor());
+    for step in [1.0, 1.5, 2.0, 3.0, 5.0, 7.5, 10.0] {
+        if step * power >= peak {
+            return step * power;
+        }
+    }
+    10.0 * power
 }
 
 /// A ring gauge: a full circle in `track`, and an arc in `color` clockwise from the top for
@@ -220,6 +256,15 @@ mod tests {
         let pts = g.points(bounds(100., 50.), &[100.0, 100.0], 5);
         assert_eq!(pts[0].x, px(75.));
         assert_eq!(pts[1].x, px(100.));
+    }
+
+    #[test]
+    fn nice_maxima() {
+        assert_eq!(nice_max([0.0, 3.0], 1.0), 5.0);
+        assert_eq!(nice_max([95.0], 1.0), 150.0);
+        assert_eq!(nice_max([], 16_000.0), 20_000.0);
+        assert_eq!(nice_max([1.2e6], 1.0), 1.5e6);
+        assert_eq!(nice_max([f32::NAN], 10.0), 15.0);
     }
 
     #[test]

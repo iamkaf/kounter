@@ -1,0 +1,443 @@
+//! Small building blocks the pages share: cards, labels, tiles, meters and charts.
+
+use crate::format;
+use crate::graph::{self, Graph};
+use crate::theme::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, Div, FontFeatures, FontWeight, IntoElement, ParentElement, SharedString, Styled,
+    div, px, relative,
+};
+use std::sync::Arc;
+
+pub const DASH: &str = "—";
+
+pub fn mono() -> Div {
+    div().font_family(MONO)
+}
+
+/// Tabular figures: digits all the same width, so numbers don't shift as they change. The
+/// window uses them throughout.
+pub fn tabular() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+}
+
+/// Proportional figures, for names: Inter's tabular set also widens the hyphen.
+pub fn words() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 0)]))
+}
+
+pub fn card() -> Div {
+    div()
+        .bg(hsla(SURFACE))
+        .border_1()
+        .border_color(hsla(LINE))
+        .rounded(CARD_RADIUS)
+}
+
+pub fn label(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(12.))
+        .text_color(hsla(MUTED))
+        .child(text.into())
+}
+
+pub fn card_title(title: impl Into<SharedString>, subtitle: impl Into<SharedString>) -> Div {
+    let subtitle = subtitle.into();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .min_w_0()
+        .font_features(words())
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .when(!subtitle.is_empty(), |d| {
+            d.child(label(subtitle).truncate())
+        })
+}
+
+/// A card's top row: its title on the left, `right` (a legend, a control) on the right.
+pub fn card_head(title: Div, right: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .justify_between()
+        .items_start()
+        .gap(px(16.))
+        .child(title)
+        .child(right)
+}
+
+/// The top of a page: its name, a line about what it shows, and `right`.
+pub fn page_head(
+    title: &'static str,
+    subtitle: impl Into<SharedString>,
+    right: Option<AnyElement>,
+) -> Div {
+    div()
+        .flex()
+        .items_end()
+        .justify_between()
+        .gap(px(16.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .min_w_0()
+                .font_features(words())
+                .child(
+                    div()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(hsla(MUTED))
+                        .truncate()
+                        .child(subtitle.into()),
+                ),
+        )
+        .children(right)
+}
+
+/// A page's column of cards.
+pub fn page() -> Div {
+    div().flex().flex_col().gap(GAP).p(PAGE_PADDING)
+}
+
+/// A reading: its name, the value, and a smaller note under it.
+pub fn tile(
+    name: &'static str,
+    value: impl Into<SharedString>,
+    note: impl Into<SharedString>,
+) -> Div {
+    let note = note.into();
+    card()
+        .flex_1()
+        .flex_basis(px(0.))
+        .min_w_0()
+        .px(px(14.))
+        .py(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(label(name))
+        .child(
+            div()
+                .text_size(px(20.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(26.))
+                .truncate()
+                .child(value.into()),
+        )
+        .child(label(if note.is_empty() { " ".into() } else { note }).truncate())
+}
+
+/// A row of tiles that share the width.
+pub fn tiles(tiles: impl IntoIterator<Item = Div>) -> Div {
+    div().flex().gap(px(12.)).children(tiles)
+}
+
+/// A thin horizontal bar, `frac` (0 to 1) of it filled.
+pub fn meter(frac: f32, color: u32, height: f32) -> Div {
+    div()
+        .h(px(height))
+        .w_full()
+        .rounded(px(height / 2.))
+        .bg(hsla(TRACK))
+        .child(
+            div()
+                .h_full()
+                .rounded(px(height / 2.))
+                .bg(hsla(color))
+                .w(relative(frac.clamp(0.0, 1.0))),
+        )
+}
+
+/// A bar split into parts, each `(share, color)`; whatever the shares leave is track.
+pub fn stacked(parts: &[(f32, gpui::Hsla)], height: f32) -> Div {
+    div()
+        .h(px(height))
+        .w_full()
+        .flex()
+        .gap(px(2.))
+        .rounded(px(5.))
+        .overflow_hidden()
+        .bg(hsla(TRACK))
+        .children(
+            parts
+                .iter()
+                .filter(|(share, _)| *share > 0.0)
+                .map(|&(share, color)| div().h_full().w(relative(share.clamp(0.0, 1.0))).bg(color)),
+        )
+}
+
+/// A colored dot, a name and a value: one entry of a chart's legend.
+pub fn legend(color: u32, name: &'static str, value: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(12.))
+        .child(div().size(px(8.)).rounded_full().bg(hsla(color)))
+        .child(div().text_color(hsla(MUTED)).child(name))
+        .child(div().font_weight(FontWeight::MEDIUM).child(value.into()))
+}
+
+/// What a chart's vertical axis counts.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Scale {
+    /// 0 to 100%.
+    Percent,
+    /// Bytes per second, from 0 to a round number above the highest value shown, never
+    /// below the given floor.
+    Rate(f32),
+}
+
+/// One line of a chart.
+pub struct Line {
+    pub color: u32,
+    pub values: Vec<f32>,
+    /// Shade the area under it (the chart's main line).
+    pub fill: bool,
+}
+
+impl Line {
+    pub fn main(color: u32, values: Vec<f32>) -> Self {
+        Self {
+            color,
+            values,
+            fill: true,
+        }
+    }
+
+    pub fn second(color: u32, values: Vec<f32>) -> Self {
+        Self {
+            color,
+            values,
+            fill: false,
+        }
+    }
+}
+
+/// Lines across `slots` samples on a shared scale, with the axis labelled in a gutter on the
+/// left so no label ever covers a line.
+pub fn chart(lines: Vec<Line>, slots: usize, scale: Scale, height: f32) -> Div {
+    let max = match scale {
+        Scale::Percent => 100.0,
+        Scale::Rate(floor) => graph::nice_max(
+            lines.iter().flat_map(|l| {
+                l.values[l.values.len().saturating_sub(slots)..]
+                    .iter()
+                    .copied()
+            }),
+            floor,
+        ),
+    };
+    let tick = |v: f32| match scale {
+        Scale::Percent => format!("{v:.0}%"),
+        Scale::Rate(_) if v == 0.0 => "0".to_owned(),
+        // Axis values are round: "15 MB/s", not "15.0 MB/s".
+        Scale::Rate(_) => format::rate(f64::from(v)).replace(".0 ", " "),
+    };
+    // Each label centered on its grid line: the top one, the middle one and the baseline.
+    let at = |text: String| {
+        div()
+            .absolute()
+            .right(px(10.))
+            .h(px(14.))
+            .mt(px(-7.))
+            .whitespace_nowrap()
+            .child(text)
+    };
+    let axis = div()
+        .relative()
+        .w(px(72.))
+        .flex_none()
+        .h_full()
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .text_color(hsla(MUTED))
+        .child(at(tick(max)).top_0())
+        .child(at(tick(max / 2.0)).top(relative(0.5)))
+        .child(at(tick(0.0)).top(relative(1.0)));
+    let mut plot = div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .border_b_1()
+        .border_t_1()
+        .border_color(hsla(GRID))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(relative(0.5))
+                .h(px(1.))
+                .bg(hsla(GRID)),
+        );
+    // The second lines first, so the main one is drawn over them.
+    let (main, rest): (Vec<Line>, Vec<Line>) = lines.into_iter().partition(|l| l.fill);
+    for line in rest.into_iter().chain(main) {
+        let g = Graph::new(hsla(line.color))
+            .max(max)
+            .line_width(if line.fill { 2.0 } else { 1.5 })
+            .fill(if line.fill { 0.10 } else { 0.0 });
+        plot = plot.child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(g.render(line.values, slots)),
+        );
+    }
+    div().h(px(height)).flex().child(axis).child(plot)
+}
+
+/// A small line for a reading that stays far from zero (a temperature, a fan): scaled to the
+/// values shown, at least `span` tall, with no shading under it.
+pub fn trend(color: u32, values: Vec<f32>, slots: usize, span: f32, height: f32) -> Div {
+    let shown = &values[values.len().saturating_sub(slots)..];
+    let lo = shown.iter().copied().fold(f32::INFINITY, f32::min);
+    let hi = shown.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let (lo, hi) = if lo.is_finite() && hi.is_finite() {
+        let mid = (lo + hi) / 2.0;
+        let half = ((hi - lo) / 2.0).max(span / 2.0) * 1.2;
+        ((mid - half).max(0.0), mid + half)
+    } else {
+        (0.0, span)
+    };
+    div().h(px(height)).w_full().child(
+        Graph::new(hsla(color))
+            .span(lo, hi)
+            .line_width(1.5)
+            .render(values, slots),
+    )
+}
+
+/// A small graph without an axis, for a row or a tile.
+pub fn spark(color: u32, values: Vec<f32>, slots: usize, scale: Scale, height: f32) -> Div {
+    let g = Graph::new(hsla(color)).fill(0.10);
+    let g = match scale {
+        Scale::Percent => g,
+        Scale::Rate(floor) => g.auto_scale(floor),
+    };
+    div().h(px(height)).w_full().child(g.render(values, slots))
+}
+
+/// Two lines on one auto scale, without an axis: `a` shaded, `b` thinner over it.
+pub fn duo(a: (u32, Vec<f32>), b: (u32, Vec<f32>), slots: usize, floor: f32, height: f32) -> Div {
+    let tail = |v: &[f32]| v[v.len().saturating_sub(slots)..].to_vec();
+    let max = graph::nice_max(tail(&a.1).into_iter().chain(tail(&b.1)), floor);
+    div()
+        .relative()
+        .h(px(height))
+        .w_full()
+        .child(
+            div().absolute().inset_0().child(
+                Graph::new(hsla(b.0))
+                    .max(max)
+                    .line_width(1.25)
+                    .render(b.1, slots),
+            ),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(Graph::new(hsla(a.0)).max(max).fill(0.10).render(a.1, slots)),
+        )
+}
+
+/// Cards in two columns, each card going to the shorter one; `weight` is a card's rough height.
+pub fn two_columns(mut cards: Vec<(usize, Div)>) -> Div {
+    // One card alone takes the whole width rather than leaving half of it empty.
+    if cards.len() == 1
+        && let Some((_, card)) = cards.pop()
+    {
+        return div().flex().flex_col().child(card);
+    }
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    let (mut lh, mut rh) = (0, 0);
+    for (weight, card) in cards {
+        if lh <= rh {
+            lh += weight;
+            left.push(card);
+        } else {
+            rh += weight;
+            right.push(card);
+        }
+    }
+    let column = |cards: Vec<Div>| {
+        div()
+            .flex_1()
+            .flex_basis(px(0.))
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(GAP)
+            .children(cards)
+    };
+    div()
+        .flex()
+        .items_start()
+        .gap(GAP)
+        .child(column(left))
+        .child(column(right))
+}
+
+/// A message in place of a card's contents.
+pub fn empty(text: impl Into<SharedString>) -> Div {
+    div()
+        .py(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(label(text))
+}
+
+/// `part` of `whole` as 0 to 1.
+pub fn share(part: u64, whole: u64) -> f32 {
+    if whole == 0 {
+        0.0
+    } else {
+        (part as f64 / whole as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// A duration in seconds as people say it: `3 d 4 h`, `5 h 12 min`, `42 min`.
+pub fn uptime(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60);
+    match (d, h) {
+        (0, 0) => format!("{m} min"),
+        (0, _) => format!("{h} h {m} min"),
+        _ => format!("{d} d {h} h"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uptimes() {
+        assert_eq!(uptime(59), "0 min");
+        assert_eq!(uptime(3 * 3600 + 120), "3 h 2 min");
+        assert_eq!(uptime(2 * 86_400 + 5 * 3600 + 7), "2 d 5 h");
+    }
+
+    #[test]
+    fn shares() {
+        assert_eq!(share(1, 0), 0.0);
+        assert_eq!(share(1, 4), 0.25);
+        assert_eq!(share(9, 4), 1.0);
+    }
+}

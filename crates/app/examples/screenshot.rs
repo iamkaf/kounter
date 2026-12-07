@@ -1,31 +1,45 @@
 //! Render the window off screen to a PNG, without opening anything on the desktop.
 //!
 //!     cargo run -p kounter --features test-support --example screenshot -- \
-//!         [--live] [--processes | --settings] [--accent RRGGBB] <out.png>
+//!         [--live] [--page <name>] [--size WxH] [--accent RRGGBB] <out.png>
 //!
 //! By default it draws made-up readings, so the picture is the same every time. `--live`
-//! asks the running collector instead. `--processes` shows the Processes screen, with the
-//! busiest process (or firefox, in the made-up readings) selected and expanded; `--settings`
-//! shows the Settings page. `--accent` draws with another accent color.
+//! asks the running collector instead (and waits a few ticks, so the small graphs have
+//! something in them). `--page` picks the page: overview (the default), processes, cpu,
+//! memory, gpu, disks, network, sensors or settings; `--processes` and `--settings` are short
+//! for two of them. On the Processes page the busiest process (or firefox, in the made-up
+//! readings) is selected and expanded. `--size` sets the window's size in logical pixels
+//! (1280x960, as the app opens, by default). `--accent` draws with another accent color.
 
 use gpui::{AppContext as _, HeadlessAppContext, px, size};
 use kounter::client::{self, Data, Detail, Gpu, Processes, Series, Status, Summary, Want};
 use kounter::ui::Page;
-use kounter_proto::{KounterProxy, ProcessInfo};
+use kounter_proto::{
+    DiskInfo, FilesystemInfo, InterfaceInfo, KounterProxy, ProcessInfo, SensorInfo, sort,
+};
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut live = false;
-    let mut processes = false;
-    let mut settings = false;
+    let mut page = Page::Overview;
     let mut accent = None;
+    let mut window_size = (1280.0, 960.0);
     let mut out = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--live" => live = true,
-            "--processes" => processes = true,
-            "--settings" => settings = true,
+            "--processes" => page = Page::Processes,
+            "--settings" => page = Page::Settings,
+            "--page" => {
+                let name = args.next().ok_or("--page needs a name")?;
+                page = page_named(&name).ok_or(format!("no page called {name:?}"))?;
+            }
+            "--size" => {
+                let spec = args.next().ok_or("--size needs WxH")?;
+                let (w, h) = spec.split_once('x').ok_or("--size needs WxH")?;
+                window_size = (w.parse()?, h.parse()?);
+            }
             "--accent" => {
                 let hex = args.next().ok_or("--accent needs a color")?;
                 accent = Some(u32::from_str_radix(hex.trim_start_matches('#'), 16)?);
@@ -34,18 +48,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let out = out.ok_or(
-        "usage: screenshot [--live] [--processes | --settings] [--accent RRGGBB] <out.png>",
+        "usage: screenshot [--live] [--page <name>] [--size WxH] [--accent RRGGBB] <out.png>",
     )?;
+    let processes = page == Page::Processes;
     let data = if live {
-        live_data(processes)?
+        live_data(page)?
     } else {
-        sample_data()
+        sample_data(page)
     };
     let select = if processes { data.detail_pid } else { None };
 
     let mut cx = HeadlessAppContext::with_platform(
         gpui_platform::current_platform(true).text_system(),
-        Arc::new(gpui_kit_assets::Assets),
+        Arc::new(kounter::Assets),
         gpui_platform::current_headless_renderer,
     );
     cx.update(|cx| {
@@ -54,19 +69,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             kounter::theme::set_accent(hex, cx);
         }
     });
-    let window = cx.open_window(size(px(1280.), px(960.)), |window, cx| {
+    let window = cx.open_window(size(px(window_size.0), px(window_size.1)), |window, cx| {
         let view = cx.new(|cx| {
-            let mut view = kounter::ui::Kounter::with_data(data, window, cx);
+            let mut view = kounter::ui::Kounter::with_data(Data::default(), window, cx);
             if !live {
                 view.set_hostname("workstation");
             }
-            if processes {
-                view.go(Page::Processes, window, cx);
-                if let Some(pid) = select {
-                    view.select(pid, true, cx);
-                }
-            } else if settings {
-                view.go(Page::Settings, window, cx);
+            view.go(page, window, cx);
+            // After going there: a page clears the last page's process list.
+            view.set_data(data, cx);
+            if let Some(pid) = select {
+                view.select(pid, true, cx);
             }
             view
         });
@@ -80,30 +93,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn live_data(all: bool) -> zbus::Result<Data> {
+fn page_named(name: &str) -> Option<Page> {
+    Some(match name {
+        "overview" => Page::Overview,
+        "processes" => Page::Processes,
+        "cpu" => Page::Cpu,
+        "memory" => Page::Memory,
+        "gpu" => Page::Gpu,
+        "disks" => Page::Disks,
+        "network" => Page::Network,
+        "sensors" => Page::Sensors,
+        "settings" => Page::Settings,
+        _ => return None,
+    })
+}
+
+fn live_data(page: Page) -> zbus::Result<Data> {
+    let all = page == Page::Processes;
     zbus::block_on(async {
         let conn = zbus::Connection::session().await?;
         let proxy = KounterProxy::new(&conn).await?;
         let want = Want {
-            processes: if all {
-                Processes::All
-            } else {
-                Processes::Top(7)
+            processes: match page {
+                Page::Processes => Processes::All,
+                Page::Memory => Processes::Top(8, sort::MEMORY),
+                Page::Gpu => Processes::Top(8, sort::GPU),
+                Page::Disks => Processes::Top(8, sort::DISK),
+                _ => Processes::Top(8, sort::CPU),
             },
+            thread_history: page == Page::Cpu,
+            disks: page == Page::Disks,
+            interfaces: page == Page::Network,
+            sensors: page == Page::Sensors,
             ..Want::default()
         };
-        // Ask twice: the first request for processes only starts the collector's scans.
+        // Ask on several ticks: the first request for processes only starts the collector's
+        // scans, and the small graphs fill one tick at a time.
         let mut data = Data::default();
         data.apply(client::fetch(proxy.clone(), want.clone()).await?);
         let mut ticks = futures_util::StreamExt::boxed(proxy.receive_tick().await?);
-        futures_util::StreamExt::next(&mut ticks).await;
-        futures_util::StreamExt::next(&mut ticks).await;
-        let want = Want {
-            last_seq: data.last_seq(),
-            last_tick: data.last_tick(),
-            ..want
-        };
-        data.apply(client::fetch(proxy.clone(), want).await?);
+        for _ in 0..8 {
+            futures_util::StreamExt::next(&mut ticks).await;
+            let want = Want {
+                last_seq: data.last_seq(),
+                last_tick: data.last_tick(),
+                ..want.clone()
+            };
+            data.apply(client::fetch(proxy.clone(), want).await?);
+        }
         if all && let Some(pid) = data.processes.first().map(|p| p.pid) {
             // Two readings, a tick apart, so the CPU graph has something in it.
             client::detail(&proxy, pid).await?;
@@ -117,7 +154,7 @@ fn live_data(all: bool) -> zbus::Result<Data> {
 }
 
 /// Smooth made-up readings in the ranges a busy desktop shows.
-fn sample_data() -> Data {
+fn sample_data(page: Page) -> Data {
     let wave = |n: usize, base: f32, amp: f32, seed: f32| -> Series {
         (0..n)
             .map(|i| {
@@ -145,7 +182,7 @@ fn sample_data() -> Data {
         app: String::new(),
     };
     const MIB: u64 = 1 << 20;
-    Data {
+    let mut data = Data {
         status: Status::Running,
         summary: Some(Summary {
             seq: 4000,
@@ -159,10 +196,16 @@ fn sample_data() -> Data {
             cpu_temp: Some(61.2),
             mem_used: 26_100 * MIB,
             mem_total: 64 * 1024 * MIB,
-            swap_used: 0,
+            mem_free: Some(17_900 * MIB),
+            swap_used: 310 * MIB,
             swap_total: 8 * 1024 * MIB,
             net_down: Some(12_400_000.0),
             net_up: Some(800_000.0),
+            net_peak: Some((48_000_000.0, 11_000_000.0)),
+            disk_read: Some(8_900_000.0),
+            disk_write: Some(2_300_000.0),
+            load: Some([3.42, 2.87, 2.11]),
+            uptime: Some(3 * 86_400 + 4 * 3600 + 1260),
             processes: Some(412),
             threads: Some(3948),
             collector_cpu: 0.3,
@@ -184,10 +227,119 @@ fn sample_data() -> Data {
         }),
         cpu: wave(3600, 24.0, 18.0, 0.0),
         mem: wave(3600, 40.0, 1.0, 3.0),
+        swap: wave(3600, 3.8, 0.2, 5.0),
         net_down: wave(3600, 9_000_000.0, 5_000_000.0, 7.0),
         net_up: wave(3600, 700_000.0, 300_000.0, 11.0),
+        disk_read: wave(3600, 6_000_000.0, 5_000_000.0, 13.0),
+        disk_write: wave(3600, 2_000_000.0, 1_500_000.0, 19.0),
         gpu: wave(3600, 36.0, 14.0, 17.0),
+        gpu_mem: wave(3600, 41.0, 2.0, 23.0),
         threads: threads.to_vec(),
+        thread_history: threads
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                wave(
+                    60,
+                    t as f32,
+                    (t as f32).min(100.0 - t as f32) * 0.8,
+                    i as f32 * 9.0,
+                )
+            })
+            .collect(),
+        thread_history_full: true,
+        disks: vec![
+            DiskInfo {
+                name: "nvme0n1".to_owned(),
+                model: "Samsung SSD 990 PRO 2TB".to_owned(),
+                read: 8_400_000.0,
+                write: 2_100_000.0,
+                busy: 14.0,
+                size: 2_000_398_934_016,
+            },
+            DiskInfo {
+                name: "sda".to_owned(),
+                model: "WDC WD40EFRX-68N32N0".to_owned(),
+                read: 500_000.0,
+                write: 200_000.0,
+                busy: 3.0,
+                size: 4_000_787_030_016,
+            },
+        ],
+        filesystems: vec![
+            FilesystemInfo {
+                device: "nvme0n1p3".to_owned(),
+                fstype: "btrfs".to_owned(),
+                mounts: vec!["/".to_owned(), "/home".to_owned()],
+                used: 1_210_000_000_000,
+                total: 1_990_000_000_000,
+            },
+            FilesystemInfo {
+                device: "nvme0n1p2".to_owned(),
+                fstype: "ext4".to_owned(),
+                mounts: vec!["/boot".to_owned()],
+                used: 410_000_000,
+                total: 1_020_000_000,
+            },
+            FilesystemInfo {
+                device: "nvme0n1p1".to_owned(),
+                fstype: "vfat".to_owned(),
+                mounts: vec!["/boot/efi".to_owned()],
+                used: 19_000_000,
+                total: 627_000_000,
+            },
+            FilesystemInfo {
+                device: "sda1".to_owned(),
+                fstype: "ext4".to_owned(),
+                mounts: vec!["/mnt/archive".to_owned()],
+                used: 3_620_000_000_000,
+                total: 3_940_000_000_000,
+            },
+        ],
+        interfaces: vec![
+            InterfaceInfo {
+                name: "enp6s0".to_owned(),
+                kind: "wired".to_owned(),
+                state: "up".to_owned(),
+                down: 12_400_000.0,
+                up: 800_000.0,
+                rx_total: 84_200_000_000,
+                tx_total: 6_100_000_000,
+                addresses: vec!["192.168.1.20".to_owned(), "2001:db8::20".to_owned()],
+            },
+            InterfaceInfo {
+                name: "wlan0".to_owned(),
+                kind: "wireless".to_owned(),
+                state: "down".to_owned(),
+                down: 0.0,
+                up: 0.0,
+                rx_total: 0,
+                tx_total: 0,
+                addresses: vec![],
+            },
+            InterfaceInfo {
+                name: "virbr0".to_owned(),
+                kind: "virtual".to_owned(),
+                state: "down".to_owned(),
+                down: 0.0,
+                up: 0.0,
+                rx_total: 0,
+                tx_total: 0,
+                addresses: vec!["192.168.122.1".to_owned()],
+            },
+            InterfaceInfo {
+                name: "tailscale0".to_owned(),
+                kind: "virtual".to_owned(),
+                state: "unknown".to_owned(),
+                down: 2_100.0,
+                up: 900.0,
+                rx_total: 310_000_000,
+                tx_total: 120_000_000,
+                addresses: vec!["100.101.102.103".to_owned()],
+            },
+        ],
+        sensors: sample_sensors(),
+        recent: Default::default(),
         processes: vec![
             proc(
                 "engine-editor",
@@ -259,5 +411,83 @@ fn sample_data() -> Data {
             gpu_memory: Some(310 * MIB),
         }),
         detail_pid: Some(3120),
+    };
+    // A couple of minutes of each disk's, interface's and sensor's readings.
+    let n = 120;
+    let swing = |i: usize, seed: f32| {
+        let t = i as f32 + seed;
+        ((t * 0.21).sin() * 0.6 + (t * 0.057).sin() * 0.3 + (t * 0.83).sin() * 0.1) as f64
+    };
+    for i in 0..n {
+        data.recent.begin(i as u64);
+        for (k, d) in data.disks.iter().enumerate() {
+            let s = swing(i, k as f32 * 7.0);
+            data.recent
+                .push_pair(&d.name, d.read * (1.0 + 0.7 * s), d.write * (1.0 + 0.6 * s));
+        }
+        for (k, it) in data.interfaces.iter().enumerate() {
+            let s = swing(i, k as f32 * 5.0);
+            data.recent
+                .push_pair(&it.name, it.down * (1.0 + 0.5 * s), it.up * (1.0 + 0.4 * s));
+        }
+        for (k, sensor) in data.sensors.iter().enumerate() {
+            let s = swing(i, k as f32 * 3.0);
+            data.recent
+                .push(&sensor.id, sensor.value * (1.0 + 0.04 * s));
+        }
     }
+    let _ = page;
+    data
+}
+
+fn sample_sensors() -> Vec<SensorInfo> {
+    let s = |chip: &str, label: &str, kind: &str, value: f64, high: f64| SensorInfo {
+        chip: chip.to_owned(),
+        label: label.to_owned(),
+        kind: kind.to_owned(),
+        id: format!("{chip}/{label}"),
+        value,
+        high,
+    };
+    vec![
+        s("CPU (k10temp)", "Tctl", "temperature", 61.2, -1.0),
+        s("CPU (k10temp)", "Tccd1", "temperature", 55.8, -1.0),
+        s("CPU (k10temp)", "Tccd2", "temperature", 52.1, -1.0),
+        s(
+            "NVIDIA GeForce RTX 4070 Ti SUPER",
+            "GPU",
+            "temperature",
+            54.0,
+            90.0,
+        ),
+        s(
+            "NVIDIA GeForce RTX 4070 Ti SUPER",
+            "Power",
+            "power",
+            142.0,
+            285.0,
+        ),
+        s("nct6799", "CPU fan", "fan", 1180.0, -1.0),
+        s("nct6799", "Pump", "fan", 2410.0, -1.0),
+        s("nct6799", "System fan 1", "fan", 860.0, -1.0),
+        s("nct6799", "System fan 2", "fan", 0.0, -1.0),
+        s("nct6799", "SYSTIN", "temperature", 36.0, 115.0),
+        s("nct6799", "Vcore", "voltage", 1.21, -1.0),
+        s(
+            "nvme0 (Samsung SSD 990 PRO 2TB)",
+            "Composite",
+            "temperature",
+            71.9,
+            84.8,
+        ),
+        s(
+            "nvme0 (Samsung SSD 990 PRO 2TB)",
+            "Sensor 2",
+            "temperature",
+            78.4,
+            84.8,
+        ),
+        s("Network (r8169)", "temp1", "temperature", 47.0, 120.0),
+        s("spd5118", "temp1", "temperature", 42.5, 85.0),
+    ]
 }
