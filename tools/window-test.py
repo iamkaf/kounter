@@ -370,6 +370,19 @@ def tests(app, coll):
     back = collector_calls(3)
     check("asks again once restored", len(back) >= 4, f"{len(back)} calls in 3 s")
 
+    # The panel widget's "Open Kounter" calls ShowApp, which raises the running app.
+    kwin("K().minimized = true;")
+    pump(300)
+    subprocess.run(["busctl", "--user", "call", "io.github.iamkaf.Kounter", "/io/github/iamkaf/Kounter",
+                    "io.github.iamkaf.Kounter", "ShowApp"], check=True, timeout=5)
+    pump(500)
+    w = window()
+    check("ShowApp brings the window back", not w["min"], "minimized" if w["min"] else "shown")
+    second = subprocess.run([os.path.join(REPO, "target/release/kounter")], timeout=10,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    check("a second copy hands over and exits", second.returncode == 0 and app.poll() is None,
+          f"exit {second.returncode}")
+
     processes_tests(app, coll)
 
     press_button("close")

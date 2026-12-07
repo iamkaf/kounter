@@ -11,6 +11,13 @@ pub const BUS_NAME: &str = "io.github.iamkaf.Kounter";
 pub const OBJECT_PATH: &str = "/io/github/iamkaf/Kounter";
 pub const INTERFACE: &str = "io.github.iamkaf.Kounter";
 
+/// The desktop app owns this name while it runs, and serves [`APP_INTERFACE`] at
+/// [`APP_OBJECT_PATH`]: its one method, `Activate()`, shows and raises the window. A second
+/// copy of the app started while one runs calls it and exits.
+pub const APP_BUS_NAME: &str = "io.github.iamkaf.Kounter.App";
+pub const APP_OBJECT_PATH: &str = "/io/github/iamkaf/Kounter/App";
+pub const APP_INTERFACE: &str = "io.github.iamkaf.Kounter.App";
+
 /// Metric names accepted by `History` and `Sparkline`.
 pub mod metric {
     /// Total CPU load.
@@ -218,6 +225,9 @@ pub trait Kounter {
     /// such process exists. Calling it keeps a 60-second CPU history of the process (for as
     /// long as calls keep coming, at least every 10 seconds) and keeps processes scanned.
     async fn process_detail(&self, pid: u32) -> zbus::Result<HashMap<String, OwnedVariant>>;
+
+    /// Raise the desktop app's window, or start the app if it isn't running.
+    async fn show_app(&self) -> zbus::Result<()>;
 
     /// Emitted after each sample.
     #[zbus(signal)]

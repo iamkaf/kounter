@@ -1,0 +1,19 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Kaf"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "CPU, memory, GPU or network load, read from the Kounter collector",
+        "Icon": "utilities-system-monitor",
+        "Id": "io.github.iamkaf.kounter",
+        "License": "MIT OR Apache-2.0",
+        "Name": "Kounter",
+        "Version": "0.1.0",
+        "Website": "https://github.com/iamkaf/kounter"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

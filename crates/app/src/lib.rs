@@ -5,6 +5,7 @@ pub mod actions;
 pub mod client;
 pub mod format;
 pub mod graph;
+pub mod instance;
 pub mod procs;
 pub mod theme;
 pub mod ui;
@@ -84,9 +85,22 @@ pub fn report(what: &str) {
 
 pub fn run() {
     timing();
+    let mut activations = match instance::claim() {
+        Ok(instance::Claim::Shown) => return,
+        Ok(instance::Claim::First(i)) => Some(i),
+        // Without a session bus there is no collector either; open anyway and say so.
+        Err(e) => {
+            eprintln!(
+                "kounter: could not claim {}: {e}",
+                kounter_proto::APP_BUS_NAME
+            );
+            None
+        }
+    };
+    report("bus name claimed");
     gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             report("platform ready");
             gpui_component::init(cx);
             report("components ready");
@@ -98,9 +112,22 @@ pub fn run() {
                 root(view, window, cx)
             });
             report("window opened");
-            if let Err(e) = opened {
-                eprintln!("kounter: could not open a window: {e}");
-                cx.quit();
+            match opened {
+                Ok(handle) => {
+                    // Another copy started, or the panel widget asked: bring the window up.
+                    if let Some(mut instance) = activations.take() {
+                        cx.spawn(async move |cx| {
+                            while instance.activated().await {
+                                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                            }
+                        })
+                        .detach();
+                    }
+                }
+                Err(e) => {
+                    eprintln!("kounter: could not open a window: {e}");
+                    cx.quit();
+                }
             }
         });
 }

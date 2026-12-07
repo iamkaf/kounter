@@ -1,0 +1,139 @@
+// What one metric shows: its names, color, current value and the line under the popup title.
+import QtQuick
+import "Format.js" as Format
+
+QtObject {
+    id: root
+
+    required property var collector
+    property string metric: "cpu"
+    property bool followAccent: false
+    // The theme's text and accent colors. Kirigami's theme follows the color scheme only on
+    // visual items, so the widget passes them in.
+    property color textColor: "#E9EBEE"
+    property color accentColor: "#3DAEE9"
+
+    readonly property var s: collector.summary
+    readonly property bool hasGpu: s.gpu !== undefined
+    // There is something to show: the collector answers, and has this metric.
+    readonly property bool available: collector.running && (metric !== "gpu" || hasGpu)
+
+    readonly property string title: ({ cpu: i18n("CPU"), memory: i18n("Memory"), gpu: i18n("GPU"), network: i18n("Network") })[metric] || ""
+    readonly property string shortLabel: ({ cpu: i18nc("short for CPU, in a panel", "CPU"), memory: i18nc("short for memory, in a panel", "MEM"), gpu: i18nc("short for GPU, in a panel", "GPU"), network: i18nc("short for network, in a panel", "NET") })[metric] || ""
+
+    // Kounter's series colors (BRIEF.md §7). Memory's light grey would vanish on a light panel,
+    // so it follows the theme's text color instead.
+    readonly property color color: {
+        switch (metric) {
+        case "cpu":
+            return followAccent ? accentColor : "#5CC8FF";
+        case "memory":
+            return textColor;
+        case "gpu":
+            return "#FFA94D";
+        default:
+            return "#9BDCFF";
+        }
+    }
+
+    // 0 to 1, for bars and rings; network has none.
+    readonly property real fraction: {
+        if (!available) {
+            return 0;
+        }
+        switch (metric) {
+        case "cpu":
+            return (s.cpu || 0) / 100;
+        case "memory":
+            return s.mem_total ? s.mem_used / s.mem_total : 0;
+        case "gpu":
+            return (s.gpu || 0) / 100;
+        default:
+            return 0;
+        }
+    }
+
+    // The number in the panel.
+    readonly property string value: {
+        if (!available) {
+            return "—";
+        }
+        switch (metric) {
+        case "cpu":
+            return Format.percent(s.cpu);
+        case "memory":
+            return Format.percent(fraction * 100);
+        case "gpu":
+            return Format.percent(s.gpu);
+        default: {
+            const p = Format.rateParts(s.net_down);
+            return "↓" + p[0] + " " + p[1];
+        }
+        }
+    }
+
+    // Next to the number where there is room: GPU temperature.
+    readonly property string extra: available && metric === "gpu" && s.gpu_temp !== undefined ? s.gpu_temp.toFixed(0) + "°" : ""
+
+    // Network in the panel: both directions in one unit.
+    readonly property var ratePair: Format.ratePair(s.net_down, s.net_up)
+
+    // The popup's headline number.
+    readonly property string headline: {
+        if (!available) {
+            return "—";
+        }
+        if (metric === "memory") {
+            return Format.bytes(s.mem_used);
+        }
+        if (metric === "network") {
+            return Format.rate(s.net_down);
+        }
+        return value;
+    }
+
+    readonly property string subtitle: {
+        if (!collector.running) {
+            return collector.everReplied ? i18n("The Kounter collector stopped answering") : i18n("The Kounter collector isn't running");
+        }
+        if (metric === "gpu" && !hasGpu) {
+            return i18n("No GPU the collector can read");
+        }
+        const parts = [];
+        switch (metric) {
+        case "cpu":
+            if (s.cpu_model) {
+                parts.push(Format.cpuModel(s.cpu_model));
+            }
+            if (s.cpu_freq_max_mhz) {
+                parts.push((s.cpu_freq_max_mhz / 1000).toFixed(2) + " GHz");
+            }
+            if (s.cpu_temp !== undefined) {
+                parts.push(s.cpu_temp.toFixed(0) + " °C");
+            }
+            break;
+        case "memory":
+            parts.push(i18n("of %1", Format.bytes(s.mem_total)));
+            if (s.swap_total) {
+                parts.push(i18n("swap %1", Format.bytes(s.swap_used)));
+            }
+            break;
+        case "gpu":
+            parts.push(Format.gpuModel(s.gpu_name));
+            if (s.gpu_temp !== undefined) {
+                parts.push(s.gpu_temp.toFixed(0) + " °C");
+            }
+            if (s.gpu_power !== undefined) {
+                parts.push(s.gpu_power.toFixed(0) + " W");
+            }
+            if (s.gpu_mem_used !== undefined) {
+                parts.push(i18n("VRAM %1 / %2", Format.bytes(s.gpu_mem_used), Format.bytes(s.gpu_mem_total)));
+            }
+            break;
+        default:
+            parts.push(i18n("↑ %1", Format.rate(s.net_up)));
+            break;
+        }
+        return parts.join(" · ");
+    }
+}

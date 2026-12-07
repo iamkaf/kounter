@@ -193,3 +193,21 @@ driver the collector carries on without GPU keys). Driver 615.71.09, RTX 4070 Ti
 - Checked against `nvidia-smi pmon` during a short NVENC encode: the collector gave ffmpeg 2%
   (pmon: SM 1%, encoder 49%), and the card's encoder load as 50%. The GPU column is SM (3D
   and compute) load, like the card's "load"; encoder load shows on the card only.
+
+## M4: Plasma widget (2026-12-07)
+
+The widget polls `Summary()` and one `Sparkline()` (two for network) per collector tick, and
+only while its popup is open also `History()`, `PerThreadLoad()` and `Processes(…, 3)`. It
+never makes the collector scan processes while it sits on the panel.
+
+| What | Measured |
+|---|---|
+| `plasmawindowed io.github.iamkaf.kounter` (the widget in a window of its own, so this includes drawing a window every second), 20 s | 0.50% of a core |
+| Collector meanwhile | 0.05% (no process scan) |
+
+- Drawn with QtQuick Shapes (`PathPolyline`, `PathAngleArc`) and the curve renderer, as
+  BRIEF.md asks; no `Canvas`.
+- A `Shape` takes its implicit size from its path's bounding box. Placed directly in a
+  layout, with a path that follows the item's size, that never settles and hangs the scene;
+  the sparklines therefore always fill a plain sized `Item`.
+- Mission Center comparison: still not done (Mission Center and `pidstat` aren't installed).

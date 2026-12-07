@@ -1,5 +1,5 @@
 use crate::sampler::Collector;
-use kounter_proto::ProcessInfo;
+use kounter_proto::{APP_BUS_NAME, APP_INTERFACE, APP_OBJECT_PATH, ProcessInfo};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use zbus::object_server::SignalEmitter;
@@ -60,6 +60,50 @@ impl Service {
             .ok_or_else(|| fdo::Error::InvalidArgs(format!("no process {pid}")))
     }
 
+    /// Raise the app's window if it runs; start it otherwise.
+    async fn show_app(&self, #[zbus(connection)] conn: &zbus::Connection) -> fdo::Result<()> {
+        let dbus = fdo::DBusProxy::new(conn).await?;
+        let name = zbus::names::BusName::try_from(APP_BUS_NAME)
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        if dbus.name_has_owner(name).await? {
+            conn.call_method(
+                Some(APP_BUS_NAME),
+                APP_OBJECT_PATH,
+                Some(APP_INTERFACE),
+                "Activate",
+                &(),
+            )
+            .await?;
+            return Ok(());
+        }
+        launch_app().map_err(|e| fdo::Error::Failed(format!("could not start the app: {e}")))
+    }
+
     #[zbus(signal)]
     pub async fn tick(emitter: &SignalEmitter<'_>, seq: u64) -> zbus::Result<()>;
+}
+
+/// Start the desktop app in a systemd unit of its own, named as desktop launchers name app
+/// units (`app-<app ID>@<random>.service`): a child of the collector would live in the
+/// collector's cgroup and be stopped with it.
+fn launch_app() -> std::io::Result<()> {
+    // Next to the collector when installed together; otherwise wherever PATH finds it.
+    let app = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("kounter"))
+        .filter(|p| p.is_file())
+        .map_or_else(|| "kounter".into(), |p| p.into_os_string());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let unit = format!("app-io.github.iamkaf.Kounter@{nanos:x}.service");
+    let mut child = std::process::Command::new("systemd-run")
+        .args(["--user", "--collect", "--quiet", "--unit", &unit, "--"])
+        .arg(&app)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    // systemd-run returns once the unit has started; reap it so it doesn't linger.
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
