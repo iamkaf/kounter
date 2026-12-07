@@ -1,6 +1,6 @@
 # Working on this repo
 
-README.md describes the architecture; `docs/perf.md` has the performance budgets and every measurement; the design tokens are in `crates/app/src/theme.rs`. The mockups are in `design/` (start with `design/screenshots/`; open `design/html/*.html` for exact CSS values). Numbers in the mockups are sample data.
+README.md describes the architecture; `docs/perf.md` has the performance budgets and every measurement; the design tokens are in `crates/app/src/theme.rs`.
 
 ## Rules
 

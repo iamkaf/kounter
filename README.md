@@ -21,8 +21,8 @@ run, and costs next to nothing while it watches.
 Plasma's System Monitor freezes on its Processes page when a lot of processes are running.
 Kounter doesn't.
 
-`tools/freeze-test.py` opens both side by side on their Processes screens, starts thousands
-of idle processes, then ends them all at once:
+We ran both side by side on their Processes screens, started thousands of idle processes,
+then ended them all at once:
 
 | Processes | System Monitor's longest freeze | Time it was frozen | Kounter's UI thread, busiest second |
 |---|---|---|---|

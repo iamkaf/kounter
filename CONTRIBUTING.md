@@ -39,7 +39,7 @@ cargo run --release -p kounter
 [AGENTS.md](AGENTS.md) lists the rest of the tools: `--dump` and `--measure` on the
 collector, off-screen screenshots of the app, the panel widget preview, `qmllint`, and how
 to try the widget inside Plasma without adding it to your panel. The design tokens are in
-`crates/app/src/theme.rs`, and the mockups in `design/`.
+`crates/app/src/theme.rs`.
 
 ## Checks
 

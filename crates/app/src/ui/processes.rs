@@ -394,7 +394,7 @@ impl TableDelegate for ProcessTable {
     }
 }
 
-/// The CPU cell's background opacity: the mockup's shades, full at 40% of the machine.
+/// The CPU cell's background opacity: at most 0.6, reached at 40% of the machine.
 fn cpu_shade(cpu: f64) -> f32 {
     (cpu / 40.0).clamp(0.0, 0.6) as f32
 }

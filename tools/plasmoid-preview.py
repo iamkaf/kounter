@@ -74,7 +74,7 @@ Window {
     id: page
     anchors.fill: parent
     color: "#16181C"
-    // Offscreen, Kirigami has no color scheme to follow; use a dark one like the mockups'.
+    // Offscreen, Kirigami has no color scheme to follow; use a dark one like the app's.
     Kirigami.Theme.inherit: false
     Kirigami.Theme.textColor: "#E9EBEE"
     Kirigami.Theme.backgroundColor: "#1E2126"

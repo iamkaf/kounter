@@ -116,7 +116,7 @@ fn live_data(all: bool) -> zbus::Result<Data> {
     })
 }
 
-/// Smooth made-up readings in the ranges the mockups show.
+/// Smooth made-up readings in the ranges a busy desktop shows.
 fn sample_data() -> Data {
     let wave = |n: usize, base: f32, amp: f32, seed: f32| -> Series {
         (0..n)
