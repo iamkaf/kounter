@@ -1,17 +1,26 @@
 #!/bin/sh
-# Install Kounter from a release build (cargo build --release --locked).
+# Install Kounter: from a release archive, or from a checkout after
+# `cargo build --release --locked`.
 #
 #   packaging/install.sh                  # into ~/.local, for you alone
 #   sudo packaging/install.sh --system    # into /usr/local
 #   PREFIX=/usr DESTDIR=… packaging/install.sh --system   # what the RPM does
 #   packaging/install.sh --uninstall      # (or --system --uninstall) remove it again
+#   KOUNTER_BIN=~/.cargo/bin packaging/install.sh   # binaries from `cargo install`
 #
 # Nothing is started or enabled; see the README for that.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
-target=${CARGO_TARGET_DIR:-$root/target}/release
+# Where the binaries are: KOUNTER_BIN, a release archive's bin/, or cargo's output.
+if [ -n "${KOUNTER_BIN:-}" ]; then
+    target=$KOUNTER_BIN
+elif [ -x "$root/bin/kounter" ]; then
+    target=$root/bin
+else
+    target=${CARGO_TARGET_DIR:-$root/target}/release
+fi
 
 system=false
 uninstall=false
@@ -53,7 +62,7 @@ fi
 
 for bin in kounter kounter-collector kounter-tray; do
     if [ ! -x "$target/$bin" ]; then
-        echo "$target/$bin is missing: run cargo build --release --locked first." >&2
+        echo "$target/$bin is missing: build with cargo build --release --locked, or set KOUNTER_BIN." >&2
         exit 1
     fi
 done

@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build (an existing v* tag)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    timeout-minutes: 60
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - name: Build tools
+        run: |
+          dnf -y install git rpm-build rpmdevtools cargo 'rust >= 1.100' gcc \
+            'pkgconfig(xcb)' 'pkgconfig(xkbcommon-x11)' 'pkgconfig(wayland-client)' \
+            'pkgconfig(fontconfig)' 'pkgconfig(freetype2)' systemd-rpm-macros \
+            desktop-file-utils gh
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Build the RPM
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          version=${TAG#v}
+          grep -q "^Version: *$version$" packaging/kounter.spec \
+            || { echo "::error::packaging/kounter.spec is not at $version"; exit 1; }
+          rpmdev-setuptree
+          git archive --prefix="kounter-$version/" -o ~/rpmbuild/SOURCES/kounter-$version.tar.gz HEAD
+          rpmbuild -ba packaging/kounter.spec
+      - name: Archive for other distributions
+        run: |
+          version=${TAG#v}
+          name=kounter-$version-x86_64-linux
+          bins=$(dirname "$(find ~/rpmbuild/BUILD -path '*/target/release/kounter' -type f | head -1)")
+          mkdir -p "$name/bin"
+          cp "$bins/kounter" "$bins/kounter-collector" "$bins/kounter-tray" "$name/bin/"
+          cp -r packaging plasmoid README.md LICENSE-MIT LICENSE-APACHE "$name/"
+          tar czf "$name.tar.gz" "$name"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Kounter ${TAG#v}" --generate-notes \
+            ~/rpmbuild/RPMS/*/kounter-[0-9]*.rpm ~/rpmbuild/SRPMS/kounter-*.src.rpm kounter-*-x86_64-linux.tar.gz

@@ -2,8 +2,11 @@
 # "Enable internet access during builds" turned on in the project's settings.
 #
 # Build locally from a checkout:
-#   git archive --prefix=kounter-%{version}/ -o ~/rpmbuild/SOURCES/kounter-%{version}.tar.gz HEAD
+#   git archive --prefix=kounter-VERSION/ -o ~/rpmbuild/SOURCES/kounter-VERSION.tar.gz HEAD
 #   rpmbuild -ba packaging/kounter.spec
+
+# Cargo builds the binaries; there is no separate debug info package.
+%global debug_package %{nil}
 
 Name:           kounter
 Version:        0.1.0

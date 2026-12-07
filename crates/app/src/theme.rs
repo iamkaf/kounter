@@ -1,4 +1,4 @@
-//! Design tokens from BRIEF.md §7, and the gpui-component theme built from them.
+//! Kounter's design tokens, and the gpui-component theme built from them.
 
 use gpui::{App, Hsla, Pixels, Rgba, px, rgb};
 use gpui_component::{Theme, ThemeMode, ThemeTokens};

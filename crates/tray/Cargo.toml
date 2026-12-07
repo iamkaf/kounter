@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 kounter-proto = { path = "../proto" }
-# The brief's choice for StatusNotifierItem. Without tokio: async-io and the blocking API.
+# StatusNotifierItem over D-Bus. Without tokio: async-io and the blocking API.
 ksni = { version = "=0.3.8", default-features = false, features = ["async-io", "blocking"] }
 zbus = "6.6.0"
 

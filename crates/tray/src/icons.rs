@@ -1,7 +1,7 @@
 //! The tray icons, drawn into ARGB32 pixmaps: CPU as bars (the last few seconds), memory as a
 //! box filling up, GPU as a ring. Plain pixel loops: the icons are 24 or 48 pixels square.
 
-/// Kounter's series colors (BRIEF.md §7).
+/// Kounter's series colors, as in the app's theme.
 pub const CPU: u32 = 0x5CC8FF;
 pub const MEMORY: u32 = 0xC9CDD3;
 pub const GPU: u32 = 0xFFA94D;

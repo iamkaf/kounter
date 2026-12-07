@@ -1,6 +1,8 @@
 # Performance
 
-Budgets are in BRIEF.md §3 and §4. Numbers are from the primary machine: Ryzen 9 7900X
+Budgets (targets, not guarantees): the collector at 1 Hz with about 500 processes under 0.5%
+of one core and under 20 MB RSS; the app under 1% of one core while visible at 1 Hz, and its
+first frame under 200 ms cold. Numbers are from the primary machine: Ryzen 9 7900X
 (24 threads), RTX 4070 Ti Super, Fedora with Plasma 6.8 on Wayland, a busy desktop session
 (browsers, editors, Docker, agents).
 
@@ -125,7 +127,7 @@ budget can't be met by anything in Kounter. What Kounter adds after the window e
 about 70 ms. The collector's first answer, with the whole hour of history, arrives a few
 milliseconds after the first frame, so the second frame already has real graphs.
 
-### The rules from BRIEF.md §4
+### How the app keeps its cost down
 
 - The window is drawn before the first data arrives, which is fetched on GPUI's background
   executor; only applying it happens on the main thread.
@@ -154,8 +156,8 @@ window, the pointer off the table so rows update, 30 s.
 
 - The app asks for every process each tick (`Processes("cpu", filter, 0)`) and sorts, lays out
   the tree and filters on its own side; the collector filters by name and command line. At
-  this size the D-Bus round trip doesn't show in the app's CPU use, so the binary socket
-  BRIEF.md mentions isn't needed.
+  this size the D-Bus round trip doesn't show in the app's CPU use, so a binary socket for
+  the app alone isn't needed.
 - `ProcessDetail` reads `smaps_rollup` and lists `/proc/[pid]/task` for the one process asked
   about, once a tick. The 60 s CPU history is kept only for processes asked about in the last
   10 s, and dropped when they exit.
@@ -204,8 +206,8 @@ never makes the collector scan processes while it sits on the panel.
 | `plasmawindowed io.github.iamkaf.kounter` (the widget in a window of its own, so this includes drawing a window every second), 20 s | 0.50% of a core |
 | Collector meanwhile | 0.05% (no process scan) |
 
-- Drawn with QtQuick Shapes (`PathPolyline`, `PathAngleArc`) and the curve renderer, as
-  BRIEF.md asks; no `Canvas`.
+- Drawn with QtQuick Shapes (`PathPolyline`, `PathAngleArc`) and the curve renderer; no
+  `Canvas`.
 - A `Shape` takes its implicit size from its path's bounding box. Placed directly in a
   layout, with a path that follows the item's size, that never settles and hangs the scene;
   the sparklines therefore always fill a plain sized `Item`.

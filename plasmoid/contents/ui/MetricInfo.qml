@@ -21,7 +21,7 @@ QtObject {
     readonly property string title: ({ cpu: i18n("CPU"), memory: i18n("Memory"), gpu: i18n("GPU"), network: i18n("Network") })[metric] || ""
     readonly property string shortLabel: ({ cpu: i18nc("short for CPU, in a panel", "CPU"), memory: i18nc("short for memory, in a panel", "MEM"), gpu: i18nc("short for GPU, in a panel", "GPU"), network: i18nc("short for network, in a panel", "NET") })[metric] || ""
 
-    // Kounter's series colors (BRIEF.md §7). Memory's light grey would vanish on a light panel,
+    // Kounter's series colors, as in the app's theme. Memory's light grey would vanish on a light panel,
     // so it follows the theme's text color instead.
     readonly property color color: {
         switch (metric) {
