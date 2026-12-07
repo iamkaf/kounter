@@ -12,7 +12,7 @@
         "Id": "io.github.iamkaf.kounter",
         "License": "MIT OR Apache-2.0",
         "Name": "Kounter",
-        "Version": "0.1.1",
+        "Version": "0.2.0",
         "Website": "https://github.com/iamkaf/kounter"
     },
     "X-Plasma-API-Minimum-Version": "6.0"

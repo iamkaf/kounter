@@ -13,7 +13,7 @@
 %global clamp_mtime_to_source_date_epoch 0
 
 Name:           kounter
-Version:        0.1.1
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        A fast system monitor for KDE Plasma
 
@@ -85,6 +85,15 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/*.desktop
 %{_datadir}/plasma/plasmoids/io.github.iamkaf.kounter/
 
 %changelog
+* Mon Dec 07 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.2.0-1
+- Panel widget: choose each widget's color (Kounter's, Plasma's accent or your own) and
+  its bars: CPU per thread, per core or one bar; the second bar beside memory, GPU and
+  network on or off; whether the GPU bar counts the video encoder.
+- Collector: PerCoreLoad(), each physical core's load.
+- Panel widget: bars fill in whole pixels, so they all stand on one line.
+- RPM: keep the files' modification times, so Plasma doesn't keep running a cached older
+  panel widget after an upgrade.
+
 * Mon Dec 07 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.1.1-1
 - Panel widget: redrawn to be read from across the room, all solid bars: one per CPU
   thread, memory and swap, GPU load and video memory, download and upload. Red only past
