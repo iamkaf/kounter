@@ -64,15 +64,11 @@ Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
 
 ### The panel widgets
 
-| Widget | Bars |
-|---|---|
-| CPU | one per thread |
-| Memory | memory in use, with a thin bar for swap |
-| GPU | load (counting the video encoder), and video memory |
-| Network | download and upload; full is the fastest your connection has gone |
+![The panel widgets: a bar per CPU thread, memory and swap, GPU load and VRAM, network down and up](.github/widgets.png)
 
-Each widget stays in its own color and turns red only past a threshold: CPU or memory over
-90%, or the GPU over 85 °C.
+The GPU's load counts its video encoder, so recording and streaming show. A full network bar
+is the fastest your connection has gone. Each widget stays in its own color and turns red
+only past a threshold: CPU or memory over 90%, or the GPU over 85 °C.
 
 ## Install
 
