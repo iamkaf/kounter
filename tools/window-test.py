@@ -44,7 +44,7 @@ class _Sink(dbus.service.Object):
 
     @dbus.service.method("io.github.iamkaf.KounterTest", in_signature="s")
     def Out(self, s):
-        if s == "\0done":
+        if s == "\x04done":
             self.loop.quit()
         else:
             self.lines.append(s)
@@ -60,7 +60,7 @@ def kwin(js):
     src = (
         f'function out(s){{callDBus("{NAME}","/sink","io.github.iamkaf.KounterTest","Out",String(s));}}\n'
         f'function K(){{for (const w of workspace.windowList()) if (String(w.resourceClass)=="{APP_ID}") return w; return null;}}\n'
-        f'try {{ {js} }} catch (e) {{ out("error: " + e); }}\nout("\\0done");\n'
+        f'try {{ {js} }} catch (e) {{ out("error: " + e); }}\nout("\\u0004done");\n'
     )
     fd, path = tempfile.mkstemp(suffix=".js", dir=WORK)
     os.write(fd, src.encode())
