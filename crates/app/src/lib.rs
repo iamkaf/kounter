@@ -7,6 +7,7 @@ pub mod format;
 pub mod graph;
 pub mod instance;
 pub mod procs;
+pub mod settings;
 pub mod theme;
 pub mod ui;
 

@@ -1,11 +1,12 @@
 //! Render the window off screen to a PNG, without opening anything on the desktop.
 //!
 //!     cargo run -p kounter --features test-support --example screenshot -- \
-//!         [--live] [--processes] <out.png>
+//!         [--live] [--processes | --settings] [--accent RRGGBB] <out.png>
 //!
 //! By default it draws made-up readings, so the picture is the same every time. `--live`
 //! asks the running collector instead. `--processes` shows the Processes screen, with the
-//! busiest process (or firefox, in the made-up readings) selected and expanded.
+//! busiest process (or firefox, in the made-up readings) selected and expanded; `--settings`
+//! shows the Settings page. `--accent` draws with another accent color.
 
 use gpui::{AppContext as _, HeadlessAppContext, px, size};
 use kounter::client::{self, Data, Detail, Gpu, Processes, Series, Status, Summary, Want};
@@ -16,15 +17,25 @@ use std::sync::Arc;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut live = false;
     let mut processes = false;
+    let mut settings = false;
+    let mut accent = None;
     let mut out = None;
-    for arg in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--live" => live = true,
             "--processes" => processes = true,
+            "--settings" => settings = true,
+            "--accent" => {
+                let hex = args.next().ok_or("--accent needs a color")?;
+                accent = Some(u32::from_str_radix(hex.trim_start_matches('#'), 16)?);
+            }
             path => out = Some(path.to_owned()),
         }
     }
-    let out = out.ok_or("usage: screenshot [--live] [--processes] <out.png>")?;
+    let out = out.ok_or(
+        "usage: screenshot [--live] [--processes | --settings] [--accent RRGGBB] <out.png>",
+    )?;
     let data = if live {
         live_data(processes)?
     } else {
@@ -37,15 +48,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(gpui_kit_assets::Assets),
         gpui_platform::current_headless_renderer,
     );
-    cx.update(kounter::init);
+    cx.update(|cx| {
+        kounter::init(cx);
+        if let Some(hex) = accent {
+            kounter::theme::set_accent(hex, cx);
+        }
+    });
     let window = cx.open_window(size(px(1280.), px(960.)), |window, cx| {
         let view = cx.new(|cx| {
             let mut view = kounter::ui::Kounter::with_data(data, window, cx);
+            if !live {
+                view.set_hostname("workstation");
+            }
             if processes {
                 view.go(Page::Processes, window, cx);
                 if let Some(pid) = select {
                     view.select(pid, true, cx);
                 }
+            } else if settings {
+                view.go(Page::Settings, window, cx);
             }
             view
         });
@@ -79,6 +100,7 @@ fn live_data(all: bool) -> zbus::Result<Data> {
         futures_util::StreamExt::next(&mut ticks).await;
         let want = Want {
             last_seq: data.last_seq(),
+            last_tick: data.last_tick(),
             ..want
         };
         data.apply(client::fetch(proxy.clone(), want).await?);

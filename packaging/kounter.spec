@@ -1,0 +1,82 @@
+# Kounter for Fedora. Cargo fetches the locked crates at build time, so a COPR build needs
+# "Enable internet access during builds" turned on in the project's settings.
+#
+# Build locally from a checkout:
+#   git archive --prefix=kounter-%{version}/ -o ~/rpmbuild/SOURCES/kounter-%{version}.tar.gz HEAD
+#   rpmbuild -ba packaging/kounter.spec
+
+Name:           kounter
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        A fast system monitor for KDE Plasma
+
+License:        MIT OR Apache-2.0
+URL:            https://github.com/iamkaf/kounter
+Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
+
+ExclusiveArch:  x86_64 aarch64
+
+BuildRequires:  cargo
+BuildRequires:  rust >= 1.100
+BuildRequires:  gcc
+BuildRequires:  pkgconfig(xcb)
+BuildRequires:  pkgconfig(xkbcommon-x11)
+BuildRequires:  pkgconfig(wayland-client)
+BuildRequires:  pkgconfig(fontconfig)
+BuildRequires:  pkgconfig(freetype2)
+BuildRequires:  systemd-rpm-macros
+BuildRequires:  desktop-file-utils
+
+# Loaded at run time rather than linked.
+Requires:       vulkan-loader
+Requires:       fontconfig
+Requires:       libwayland-client
+# The panel widget is pure QML on Plasma's own modules.
+Recommends:     plasma-workspace
+
+%description
+Kounter shows what your machine is doing: CPU, memory, GPU, network and every process.
+A small collector samples the system once a second as a systemd user service and serves
+the readings on the session bus; the desktop app, the Plasma panel widget and the tray
+icons all read from it, so the system is read once however many views are open.
+
+%prep
+%autosetup -n %{name}-%{version}
+
+%build
+export CARGO_HOME=%{_builddir}/cargo-home
+cargo build --release --locked -p kounter -p kounter-collector -p kounter-tray
+
+%install
+PREFIX=%{_prefix} DESTDIR=%{buildroot} sh packaging/install.sh --system
+# install.sh puts user units under $PREFIX/lib; on Fedora that is %%{_userunitdir}.
+if [ "%{_prefix}/lib/systemd/user" != "%{_userunitdir}" ]; then
+    mkdir -p %{buildroot}%{_userunitdir}
+    mv %{buildroot}%{_prefix}/lib/systemd/user/* %{buildroot}%{_userunitdir}/
+fi
+
+%check
+desktop-file-validate %{buildroot}%{_datadir}/applications/*.desktop
+
+%post
+%systemd_user_post kounter-collector.service
+
+%preun
+%systemd_user_preun kounter-collector.service
+
+%files
+%license LICENSE-MIT LICENSE-APACHE
+%doc README.md
+%{_bindir}/kounter
+%{_bindir}/kounter-collector
+%{_bindir}/kounter-tray
+%{_userunitdir}/kounter-collector.service
+%{_datadir}/dbus-1/services/io.github.iamkaf.Kounter.service
+%{_datadir}/applications/io.github.iamkaf.Kounter.desktop
+%{_datadir}/applications/io.github.iamkaf.Kounter.Tray.desktop
+%{_datadir}/icons/hicolor/scalable/apps/io.github.iamkaf.Kounter.svg
+%{_datadir}/plasma/plasmoids/io.github.iamkaf.kounter/
+
+%changelog
+* Mon Dec 07 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.1.0-1
+- First release.

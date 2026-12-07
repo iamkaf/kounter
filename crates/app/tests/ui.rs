@@ -55,6 +55,23 @@ fn sidebar_and_range_respond_to_clicks(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Overview);
 }
 
+#[gpui::test]
+fn settings_choose_the_accent(cx: &mut TestAppContext) {
+    use kounter::settings::Accent;
+    let (view, cx) = open(cx);
+    click(cx, "nav Settings");
+    assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Settings);
+    click(cx, "chip Plasma accent");
+    assert_eq!(cx.read(|cx| view.read(cx).accent_setting()), Accent::System);
+    // Without a Plasma accent to follow, Kounter's own stays.
+    assert_eq!(kounter::theme::accent(), kounter::theme::ACCENT_CPU);
+    click(cx, "chip Kounter blue");
+    assert_eq!(
+        cx.read(|cx| view.read(cx).accent_setting()),
+        Accent::Kounter
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // The Processes screen
 

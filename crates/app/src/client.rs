@@ -8,8 +8,17 @@ use kounter_proto::{KounterProxy, ProcessInfo, detail, metric, sort, summary};
 use std::collections::{HashMap, VecDeque};
 use zbus::OwnedVariant;
 
-/// One hour at the default tick; the most any graph shows.
-pub const HISTORY_LEN: usize = 3600;
+/// The span of history kept: the most any graph shows.
+pub const HISTORY_SECS: u32 = 3600;
+/// One hour at the fastest tick (250 ms).
+pub const HISTORY_LEN: usize = 14_400;
+
+/// How many samples `seconds` hold at `tick_ms`.
+pub fn samples(seconds: u32, tick_ms: u32) -> usize {
+    (seconds as usize * 1000)
+        .div_ceil(tick_ms.max(1) as usize)
+        .max(1)
+}
 
 /// The latest `Summary()`, decoded. Values the collector didn't send are `None`.
 #[derive(Debug, Clone, Default)]
@@ -294,6 +303,8 @@ impl Detail {
 pub struct Want {
     /// The `seq` of the last summary applied, to spot a missed tick.
     pub last_seq: Option<u64>,
+    /// The tick of the last summary applied: the history held is at that rate.
+    pub last_tick: Option<u32>,
     /// Which processes to fetch, by CPU use.
     pub processes: Processes,
     pub filter: String,
@@ -326,11 +337,13 @@ pub async fn fetch(proxy: KounterProxy<'static>, want: Want) -> zbus::Result<Upd
     let summary = Summary::from_map(&proxy.summary().await?);
     // A gap in `seq` (or a restarted collector counting from zero) means the local history
     // has holes: take the collector's whole hour instead.
+    // So does a new tick: the local history is at the old rate.
     let history = if want
         .last_seq
         .is_none_or(|last| summary.seq != last + 1 && summary.seq != last)
+        || want.last_tick != Some(summary.tick_ms)
     {
-        let secs = HISTORY_LEN as u32;
+        let secs = HISTORY_SECS;
         Some([
             proxy.history(metric::CPU, secs).await?,
             proxy.history(metric::MEMORY, secs).await?,
@@ -386,6 +399,15 @@ impl Data {
 
     pub fn last_seq(&self) -> Option<u64> {
         self.summary.as_ref().map(|s| s.seq)
+    }
+
+    pub fn last_tick(&self) -> Option<u32> {
+        self.summary.as_ref().map(|s| s.tick_ms)
+    }
+
+    /// How many samples of history `seconds` hold at the collector's tick.
+    pub fn samples(&self, seconds: u32) -> usize {
+        samples(seconds, self.last_tick().unwrap_or(1000))
     }
 
     pub fn apply(&mut self, u: Update) {

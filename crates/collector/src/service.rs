@@ -60,6 +60,19 @@ impl Service {
             .ok_or_else(|| fdo::Error::InvalidArgs(format!("no process {pid}")))
     }
 
+    /// Sample every `ms` milliseconds (250 to 5000) from now on, and remember it. Returns the
+    /// interval in effect.
+    fn set_tick(&self, ms: u32) -> u32 {
+        let tick = self
+            .lock()
+            .set_tick(std::time::Duration::from_millis(u64::from(ms)));
+        let ms = tick.as_millis() as u32;
+        if let Err(e) = crate::config::save_tick(ms) {
+            eprintln!("kounter-collector: could not save the tick: {e}");
+        }
+        ms
+    }
+
     /// Raise the app's window if it runs; start it otherwise.
     async fn show_app(&self, #[zbus(connection)] conn: &zbus::Connection) -> fdo::Result<()> {
         let dbus = fdo::DBusProxy::new(conn).await?;

@@ -226,6 +226,10 @@ pub trait Kounter {
     /// long as calls keep coming, at least every 10 seconds) and keeps processes scanned.
     async fn process_detail(&self, pid: u32) -> zbus::Result<HashMap<String, OwnedVariant>>;
 
+    /// Sample every `ms` milliseconds (250 to 5000) from now on, and remember it across
+    /// restarts. Returns the interval in effect. The hour of history keeps its newest samples.
+    async fn set_tick(&self, ms: u32) -> zbus::Result<u32>;
+
     /// Raise the desktop app's window, or start the app if it isn't running.
     async fn show_app(&self) -> zbus::Result<()>;
 

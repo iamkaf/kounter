@@ -11,7 +11,8 @@ Usage: kounter-collector [--tick <ms>] [--dump | --measure <secs>]
 Samples CPU, memory and processes and serves them on the session bus as
 io.github.iamkaf.Kounter.
 
-  --tick <ms>   sampling interval, 250 to 5000 (default 1000)
+  --tick <ms>   sampling interval, 250 to 5000 (default: the one saved in
+                ~/.config/kounter/collector.conf by the app's settings, or 1000)
   --dump        take two samples, print what was read, and exit
   --measure <s> sample for <s> seconds without D-Bus, then print the CPU time
                 the collector used (for docs/perf.md)
@@ -19,14 +20,15 @@ io.github.iamkaf.Kounter.
   --version     show the version";
 
 struct Args {
-    tick: Duration,
+    /// From `--tick`; otherwise the saved setting, otherwise 1 s.
+    tick: Option<Duration>,
     dump: bool,
     measure: Option<u64>,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
     let mut args = Args {
-        tick: Duration::from_secs(1),
+        tick: None,
         dump: false,
         measure: None,
     };
@@ -49,7 +51,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                         "--tick must be between {MIN_TICK:?} and {MAX_TICK:?}"
                     ));
                 }
-                args.tick = tick;
+                args.tick = Some(tick);
             }
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -75,14 +77,21 @@ fn main() -> ExitCode {
         }
     };
     raise_fd_limit();
+    let tick = args.tick.unwrap_or_else(|| {
+        kounter_collector::config::load_tick()
+            .map_or(Duration::from_secs(1), |ms| {
+                Duration::from_millis(u64::from(ms))
+            })
+            .clamp(MIN_TICK, MAX_TICK)
+    });
     let result = if args.dump {
-        dump(args.tick);
+        dump(tick);
         Ok(())
     } else if let Some(secs) = args.measure {
-        measure(args.tick, Duration::from_secs(secs));
+        measure(tick, Duration::from_secs(secs));
         Ok(())
     } else {
-        serve(args.tick)
+        serve(tick)
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -112,6 +121,7 @@ fn serve(tick: Duration) -> zbus::Result<()> {
     eprintln!("kounter-collector: serving {BUS_NAME}, sampling every {tick:?}");
 
     // Between `block_on` calls, zbus's helper thread runs the connection and answers calls.
+    let mut tick = tick;
     let mut next = Instant::now() + tick;
     loop {
         let now = Instant::now();
@@ -126,10 +136,18 @@ fn serve(tick: Duration) -> zbus::Result<()> {
         let seq = {
             let mut c = lock(&collector);
             c.sample();
+            // SetTick() may have changed it.
+            tick = c.tick();
             c.seq()
         };
-        if let Err(e) = zbus::block_on(Service::tick(iface.signal_emitter(), seq)) {
-            eprintln!("kounter-collector: emitting Tick failed: {e}");
+        match zbus::block_on(Service::tick(iface.signal_emitter(), seq)) {
+            Ok(()) => {}
+            // The socket is gone: the session is ending, and there is no one left to serve.
+            Err(zbus::Error::InputOutput(e)) => {
+                eprintln!("kounter-collector: the session bus went away ({e}); exiting");
+                return Ok(());
+            }
+            Err(e) => eprintln!("kounter-collector: emitting Tick failed: {e}"),
         }
     }
 }

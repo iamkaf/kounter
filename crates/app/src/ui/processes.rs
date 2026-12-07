@@ -327,7 +327,7 @@ impl TableDelegate for ProcessTable {
                 .child(p.pid.to_string())
                 .into_any_element(),
             Col::Cpu => number(cell)
-                .bg(alpha(ACCENT_CPU, cpu_shade(p.cpu)))
+                .bg(alpha(accent(), cpu_shade(p.cpu)))
                 .child(format::percent(p.cpu))
                 .into_any_element(),
             Col::Memory => number(cell)
@@ -429,6 +429,11 @@ impl ProcessesState {
 }
 
 fn chip(id: &'static str, text: &'static str, on: bool) -> Stateful<Div> {
+    chip_frame(id, text, on).child(text)
+}
+
+/// A chip without its text, for chips that show more; `text` names it for tests.
+pub(super) fn chip_frame(id: &'static str, text: &'static str, on: bool) -> Stateful<Div> {
     div()
         .id(id)
         .debug_selector(move || format!("chip {text}"))
@@ -452,7 +457,6 @@ fn chip(id: &'static str, text: &'static str, on: bool) -> Stateful<Div> {
                     .hover(|s| s.bg(hsla(SURFACE)))
             }
         })
-        .child(text)
 }
 
 fn button(id: impl Into<SharedString>, text: impl Into<SharedString>) -> Stateful<Div> {
@@ -750,7 +754,7 @@ impl Kounter {
             )
             .child(
                 div().h(px(48.)).child(
-                    Graph::new(hsla(ACCENT_CPU))
+                    Graph::new(hsla(accent()))
                         .fill(0.12)
                         .auto_scale(1.0)
                         .render(d.cpu_history.clone(), slots),
@@ -900,7 +904,7 @@ impl Kounter {
                         let tids = tids.clone();
                         button(format!("nice {nice}"), format!("{name} ({nice})"))
                             .when(nice == current, |b| {
-                                b.border_color(hsla(ACCENT_CPU)).text_color(gpui::white())
+                                b.border_color(hsla(accent())).text_color(gpui::white())
                             })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.processes.pane = Pane::Buttons;

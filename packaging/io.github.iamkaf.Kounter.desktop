@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Kounter
+GenericName=System Monitor
+Comment=CPU, memory, GPU and processes at a glance
+Exec=kounter
+Icon=io.github.iamkaf.Kounter
+Terminal=false
+Categories=System;Monitor;
+Keywords=cpu;memory;gpu;process;task;monitor;performance;
+StartupNotify=true
+StartupWMClass=io.github.iamkaf.Kounter
+SingleMainWindow=true

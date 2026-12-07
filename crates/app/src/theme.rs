@@ -2,6 +2,52 @@
 
 use gpui::{App, Hsla, Pixels, Rgba, px, rgb};
 use gpui_component::{Theme, ThemeMode, ThemeTokens};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static ACCENT: AtomicU32 = AtomicU32::new(ACCENT_CPU);
+
+/// The accent in use: [`ACCENT_CPU`] or the system's.
+pub fn accent() -> u32 {
+    ACCENT.load(Ordering::Relaxed)
+}
+
+/// The color of links: a lighter accent.
+pub fn link() -> u32 {
+    match accent() {
+        ACCENT_CPU => LINK,
+        a => mix(a, 0xFFFFFF, 0.4),
+    }
+}
+
+/// `a` moved `t` (0 to 1) of the way to `b`, per channel.
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let channel = |shift: u32| {
+        let (x, y) = (((a >> shift) & 0xFF) as f32, ((b >> shift) & 0xFF) as f32);
+        ((x + (y - x) * t).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+/// Use `hex` as the accent from now on, in Kounter's views and in gpui-component's.
+/// Returns false if it already was.
+pub fn set_accent(hex: u32, cx: &mut App) -> bool {
+    if ACCENT.swap(hex, Ordering::Relaxed) == hex {
+        return false;
+    }
+    if cx.has_global::<Theme>() {
+        apply_accent(Theme::global_mut(cx));
+    }
+    true
+}
+
+fn apply_accent(theme: &mut Theme) {
+    let c = &mut theme.colors;
+    c.ring = hsla(accent());
+    c.caret = hsla(accent());
+    c.selection = alpha(accent(), 0.3);
+    c.link = hsla(link());
+    theme.tokens = ThemeTokens::from(&theme.colors);
+}
 
 pub const BG: u32 = 0x0E0F12;
 pub const SURFACE: u32 = 0x15171B;
@@ -15,7 +61,10 @@ pub const TEXT: u32 = 0xE9EBEE;
 pub const TEXT_2: u32 = 0xC9CDD3;
 pub const MUTED: u32 = 0xA2A8B3;
 pub const KBD_LINE: u32 = 0x2C3038;
+/// Kounter's own accent: the CPU series, heat grid and focus rings, unless the system accent
+/// is followed. See [`accent`].
 pub const ACCENT_CPU: u32 = 0x5CC8FF;
+/// The network series; also links, with Kounter's accent.
 pub const LINK: u32 = 0x9BDCFF;
 pub const ACCENT_GPU: u32 = 0xFFA94D;
 pub const OK: u32 = 0x6EE7A8;
@@ -75,9 +124,6 @@ pub fn init(cx: &mut App) {
     c.foreground = hsla(TEXT);
     c.border = hsla(LINE);
     c.input = hsla(LINE);
-    c.ring = hsla(ACCENT_CPU);
-    c.caret = hsla(ACCENT_CPU);
-    c.selection = alpha(ACCENT_CPU, 0.3);
     c.muted = hsla(SURFACE_2);
     c.muted_foreground = hsla(MUTED);
     c.title_bar = hsla(BG);
@@ -88,7 +134,6 @@ pub fn init(cx: &mut App) {
     c.secondary = hsla(SURFACE_2);
     c.secondary_hover = hsla(TRACK);
     c.secondary_foreground = hsla(TEXT);
-    c.link = hsla(LINK);
     c.table = hsla(BG);
     c.table_head = hsla(BG);
     c.table_head_foreground = hsla(MUTED);
@@ -100,6 +145,19 @@ pub fn init(cx: &mut App) {
     c.scrollbar = gpui::transparent_black();
     c.scrollbar_thumb = hsla(KBD_LINE);
     c.scrollbar_thumb_hover = hsla(MUTED);
-    // Components read these tokens, not `colors`; bring them in line.
-    theme.tokens = ThemeTokens::from(&theme.colors);
+    // Components read the tokens, not `colors`; this brings them in line too.
+    apply_accent(theme);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_is_a_lighter_accent() {
+        assert_eq!(mix(0x000000, 0xFFFFFF, 0.5), 0x808080);
+        assert_eq!(mix(0x3DAEE9, 0x3DAEE9, 0.4), 0x3DAEE9);
+        // Kounter's own pair, near enough.
+        assert_eq!(mix(ACCENT_CPU, 0xFFFFFF, 0.4), 0x9DDEFF);
+    }
 }

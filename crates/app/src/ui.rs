@@ -1,5 +1,6 @@
 //! The window: title bar, sidebar and the page it selects.
 
+mod preferences;
 mod processes;
 
 use crate::client::{self, Data, Processes, Status, Summary, Want};
@@ -33,6 +34,8 @@ const TOP_ROWS: u32 = 7;
 const TICK_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long to wait before trying again to reach a collector that didn't answer.
 const RETRY: Duration = Duration::from_secs(2);
+/// How often to look for a new Plasma accent.
+const ACCENT_POLL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -44,6 +47,7 @@ pub enum Page {
     Disks,
     Network,
     Sensors,
+    Settings,
 }
 
 impl Page {
@@ -68,6 +72,7 @@ impl Page {
             Page::Disks => "Disks",
             Page::Network => "Network",
             Page::Sensors => "Sensors",
+            Page::Settings => "Settings",
         }
     }
 }
@@ -83,7 +88,7 @@ pub enum Range {
 impl Range {
     const ALL: [Range; 3] = [Range::Minute, Range::FiveMinutes, Range::Hour];
 
-    fn seconds(self) -> usize {
+    fn seconds(self) -> u32 {
         match self {
             Range::Minute => 60,
             Range::FiveMinutes => 300,
@@ -114,8 +119,18 @@ pub struct Kounter {
     processes: ProcessesState,
     /// Set once the feed reaches the collector, for requests between ticks.
     proxy: Option<KounterProxy<'static>>,
+    settings: crate::settings::Settings,
+    /// Whether settings changes are saved: not for views made by tests and screenshots.
+    persist: bool,
+    /// Plasma's accent, whether or not it is followed, and when kdeglobals last changed.
+    system_accent: Option<u32>,
+    kdeglobals_seen: Option<std::time::SystemTime>,
+    /// An update rate asked of the collector that its summaries don't show yet.
+    pending_tick: Option<u32>,
     _detail: Option<Task<()>>,
     _feed: Option<Task<()>>,
+    _set_tick: Option<Task<()>>,
+    _accent: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -132,6 +147,26 @@ impl Kounter {
             });
         }
         this._feed = Some(cx.spawn(async move |this, cx| run_feed(this, cx).await));
+        this.settings = crate::settings::Settings::load();
+        this.persist = true;
+        this.check_system_accent(cx);
+        this.apply_accent(cx);
+        // Notice a new Plasma accent: kdeglobals is small, but only re-read when it changes.
+        this._accent = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(ACCENT_POLL).await;
+                let gone = this
+                    .update(cx, |t, cx| {
+                        if t.visible && t.check_system_accent(cx) {
+                            t.apply_accent(cx);
+                        }
+                    })
+                    .is_err();
+                if gone {
+                    return;
+                }
+            }
+        }));
         this
     }
 
@@ -181,10 +216,26 @@ impl Kounter {
             table,
             processes: ProcessesState::new(),
             proxy: None,
+            settings: crate::settings::Settings::default(),
+            persist: false,
+            system_accent: None,
+            kdeglobals_seen: None,
+            pending_tick: None,
             _detail: None,
             _feed: None,
+            _set_tick: None,
+            _accent: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Show `name` as the machine's name in the title bar.
+    pub fn set_hostname(&mut self, name: impl Into<SharedString>) {
+        self.hostname = name.into();
+    }
+
+    pub fn accent_setting(&self) -> crate::settings::Accent {
+        self.settings.accent
     }
 
     pub fn page(&self) -> Page {
@@ -214,6 +265,7 @@ impl Kounter {
         };
         Some(Want {
             last_seq: self.data.last_seq(),
+            last_tick: self.data.last_tick(),
             processes,
             filter: self.filter.read(cx).value().to_string(),
             detail,
@@ -233,6 +285,9 @@ impl Kounter {
     /// Take a tick's data.
     fn apply(&mut self, update: client::Update, cx: &mut Context<Self>) {
         self.data.apply(update);
+        if self.pending_tick.is_some() && self.pending_tick == self.data.last_tick() {
+            self.pending_tick = None;
+        }
         self.show_processes(cx);
         cx.notify();
     }
@@ -578,42 +633,15 @@ impl Kounter {
             Page::Disks => DASH.to_owned(),
             Page::Network => s.net_down.map(format::rate).unwrap_or_default(),
             Page::Sensors => s.cpu_temp.map(|t| format!("{t:.0}°")).unwrap_or_default(),
+            Page::Settings => String::new(),
         }
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let items = Page::ALL.map(|page| {
-            let active = page == self.page;
-            div()
-                .id(page.label())
-                .debug_selector(|| format!("nav {}", page.label()))
-                .flex()
-                .justify_between()
-                .items_center()
-                .px(px(12.))
-                .py(px(9.))
-                .rounded(CONTROL_RADIUS)
-                .cursor_pointer()
-                .text_size(px(14.))
-                .map(|d| {
-                    if active {
-                        d.bg(hsla(SURFACE_2))
-                            .text_color(gpui::white())
-                            .font_weight(FontWeight::SEMIBOLD)
-                    } else {
-                        d.text_color(hsla(TEXT_2)).hover(|s| s.bg(hsla(SURFACE)))
-                    }
-                })
-                .on_click(cx.listener(move |this, _, window, cx| this.go(page, window, cx)))
-                .child(page.label())
-                .child(
-                    mono()
-                        .text_size(px(12.))
-                        .text_color(hsla(MUTED))
-                        .font_weight(FontWeight::NORMAL)
-                        .child(self.nav_value(page)),
-                )
-        });
+        let mut items = Vec::with_capacity(Page::ALL.len());
+        for page in Page::ALL {
+            items.push(self.nav_item(page, cx));
+        }
         div()
             .flex()
             .flex_col()
@@ -626,7 +654,42 @@ impl Kounter {
             .border_color(hsla(LINE_SOFT))
             .children(items)
             .child(div().flex_1())
+            .child(self.nav_item(Page::Settings, cx))
+            .child(div().h(px(8.)))
             .child(self.collector_status())
+    }
+
+    fn nav_item(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let active = page == self.page;
+        div()
+            .id(page.label())
+            .debug_selector(|| format!("nav {}", page.label()))
+            .flex()
+            .justify_between()
+            .items_center()
+            .px(px(12.))
+            .py(px(9.))
+            .rounded(CONTROL_RADIUS)
+            .cursor_pointer()
+            .text_size(px(14.))
+            .map(|d| {
+                if active {
+                    d.bg(hsla(SURFACE_2))
+                        .text_color(gpui::white())
+                        .font_weight(FontWeight::SEMIBOLD)
+                } else {
+                    d.text_color(hsla(TEXT_2)).hover(|s| s.bg(hsla(SURFACE)))
+                }
+            })
+            .on_click(cx.listener(move |this, _, window, cx| this.go(page, window, cx)))
+            .child(page.label())
+            .child(
+                mono()
+                    .text_size(px(12.))
+                    .text_color(hsla(MUTED))
+                    .font_weight(FontWeight::NORMAL)
+                    .child(self.nav_value(page)),
+            )
     }
 
     fn collector_status(&self) -> impl IntoElement {
@@ -695,6 +758,8 @@ struct Stat {
     value: String,
     unit: String,
     graph: Option<(Graph, Vec<f32>)>,
+    /// Samples in the graph's span.
+    slots: usize,
     empty: &'static str,
 }
 
@@ -747,7 +812,7 @@ impl Stat {
                     .flex()
                     .items_center()
                     .map(|d| match self.graph {
-                        Some((graph, values)) => d.child(graph.render(values, 60)),
+                        Some((graph, values)) => d.child(graph.render(values, self.slots)),
                         None => d.child(label(self.empty)),
                     }),
             )
@@ -758,7 +823,7 @@ impl Kounter {
     fn overview(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let d = &self.data;
         let s = d.summary.as_ref();
-        let spark = 60;
+        let spark = d.samples(60);
         let cpu = Stat {
             label: "CPU",
             note: s
@@ -767,7 +832,8 @@ impl Kounter {
                 .unwrap_or_default(),
             value: s.map_or(DASH.to_owned(), |s| format!("{:.0}", s.cpu)),
             unit: "%".to_owned(),
-            graph: Some((Graph::new(hsla(ACCENT_CPU)).fill(0.12), d.cpu.last(spark))),
+            graph: Some((Graph::new(hsla(accent())).fill(0.12), d.cpu.last(spark))),
+            slots: spark,
             empty: "",
         };
         let memory = Stat {
@@ -782,6 +848,7 @@ impl Kounter {
                 .map(|s| format!("/ {}", format::bytes(s.mem_total)))
                 .unwrap_or_default(),
             graph: Some((Graph::new(hsla(TEXT_2)).fill(0.12), d.mem.last(spark))),
+            slots: spark,
             empty: "",
         };
         let g = s.and_then(|s| s.gpu.as_ref());
@@ -798,6 +865,7 @@ impl Kounter {
                 String::new()
             },
             graph: g.map(|_| (Graph::new(hsla(ACCENT_GPU)).fill(0.12), d.gpu.last(spark))),
+            slots: spark,
             empty: if s.is_some() {
                 "No GPU the collector can read"
             } else {
@@ -823,6 +891,7 @@ impl Kounter {
                 Graph::new(hsla(LINK)).fill(0.12).auto_scale(16_000.0),
                 d.net_down.last(spark),
             )),
+            slots: spark,
             empty: "",
         };
 
@@ -845,7 +914,7 @@ impl Kounter {
                     .flex()
                     .gap(GAP)
                     .child(self.cpu_card(cx))
-                    .child(gpu_card(s.and_then(|s| s.gpu.as_ref()), &d.gpu)),
+                    .child(gpu_card(s.and_then(|s| s.gpu.as_ref()), &d.gpu, spark)),
             )
             .child(self.top_processes(cx))
     }
@@ -878,7 +947,7 @@ impl Kounter {
                 }))
                 .child(r.label())
         });
-        let seconds = self.range.seconds();
+        let slots = self.data.samples(self.range.seconds());
         card()
             .flex_grow(2.)
             .flex_shrink(1.)
@@ -910,11 +979,11 @@ impl Kounter {
                     .relative()
                     .h(px(170.))
                     .child(
-                        Graph::new(hsla(ACCENT_CPU))
+                        Graph::new(hsla(accent()))
                             .line_width(2.0)
                             .fill(0.10)
                             .grid(hsla(GRID))
-                            .render(self.data.cpu.last(seconds), seconds),
+                            .render(self.data.cpu.last(slots), slots),
                     )
                     .child(axis_label("100%").top_0())
                     .child(axis_label("0").bottom_0()),
@@ -1004,7 +1073,7 @@ impl Kounter {
                         div()
                             .id("all-processes")
                             .text_size(px(13.))
-                            .text_color(hsla(LINK))
+                            .text_color(hsla(link()))
                             .cursor_pointer()
                             .hover(|s| s.text_color(gpui::rgb(0xCDEEFF)))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1081,7 +1150,7 @@ fn heat_grid(loads: &[f64]) -> impl IntoElement {
                         .justify_center()
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
-                        .bg(alpha(ACCENT_CPU, a))
+                        .bg(alpha(accent(), a))
                         .text_color(hsla(if a > 0.55 { BG } else { TEXT }))
                         .child(format!("{load:.0}"))
                 }))
@@ -1090,7 +1159,7 @@ fn heat_grid(loads: &[f64]) -> impl IntoElement {
         }))
 }
 
-fn gpu_card(g: Option<&client::Gpu>, history: &client::Series) -> impl IntoElement {
+fn gpu_card(g: Option<&client::Gpu>, history: &client::Series, slots: usize) -> impl IntoElement {
     let card = card()
         .flex_grow(1.)
         .flex_shrink(1.)
@@ -1241,7 +1310,7 @@ fn gpu_card(g: Option<&client::Gpu>, history: &client::Series) -> impl IntoEleme
     .child(
         div()
             .h(px(40.))
-            .child(Graph::new(hsla(ACCENT_GPU)).render(history.last(60), 60)),
+            .child(Graph::new(hsla(ACCENT_GPU)).render(history.last(slots), slots)),
     )
 }
 
@@ -1280,7 +1349,7 @@ fn cpu_bar(cpu: f64) -> impl IntoElement {
                         .h_full()
                         .w(relative(frac))
                         .rounded(px(2.))
-                        .bg(hsla(ACCENT_CPU)),
+                        .bg(hsla(accent())),
                 ),
         )
         .child(
@@ -1314,6 +1383,7 @@ impl Render for Kounter {
         let page: AnyElement = match self.page {
             Page::Overview => self.overview(cx).into_any_element(),
             Page::Processes => self.processes_page(cx).into_any_element(),
+            Page::Settings => self.settings_page(cx).into_any_element(),
             other => placeholder(other).into_any_element(),
         };
         // The Processes screen takes the whole window, as mocked; its back arrow leads out.

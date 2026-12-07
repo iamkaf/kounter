@@ -17,6 +17,16 @@ impl Ring {
         }
     }
 
+    /// Change the capacity, keeping the newest samples that fit.
+    pub fn resize(&mut self, capacity: usize) {
+        let mut r = Ring::new(capacity);
+        let keep = self.len.min(r.buf.len());
+        for v in self.last(keep) {
+            r.push(v);
+        }
+        *self = r;
+    }
+
     pub fn push(&mut self, value: f64) {
         self.buf[self.head] = value as f32;
         self.head = (self.head + 1) % self.buf.len();
@@ -76,6 +86,19 @@ mod tests {
         assert_eq!(r.last(10).collect::<Vec<_>>(), [3.0, 4.0, 5.0]);
         assert_eq!(r.last(2).collect::<Vec<_>>(), [4.0, 5.0]);
         assert_eq!(r.last(0).count(), 0);
+    }
+
+    #[test]
+    fn resize_keeps_the_newest() {
+        let mut r = Ring::new(5);
+        for v in 1..=5 {
+            r.push(f64::from(v));
+        }
+        r.resize(3);
+        assert_eq!(r.last(10).collect::<Vec<_>>(), [3.0, 4.0, 5.0]);
+        r.resize(6);
+        r.push(6.0);
+        assert_eq!(r.last(10).collect::<Vec<_>>(), [3.0, 4.0, 5.0, 6.0]);
     }
 
     #[test]

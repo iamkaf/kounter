@@ -28,8 +28,7 @@ Budgets are in BRIEF.md §3 and §4. Numbers are from the primary machine: Ryzen
 
 Repeat runs of the app-open case: 0.79%, 0.76%, 0.77%.
 
-Mission Center comparison: not done yet. Mission Center and `pidstat` (sysstat) are not
-installed on this machine.
+Mission Center comparison: see M5.
 
 ### Where the time goes
 
@@ -95,7 +94,7 @@ beside it, the window in view. The display runs at scale 1. The GPU work goes to
 | Collector CPU, widgets only (now with network) | < 0.5% | **0.028%** (was 0.018%; `/proc/net/dev` costs the kernel about 50 µs per read) |
 | Collector CPU, app open (~830 processes, a build running) | < 0.5% at ~500 processes | **0.96%** (0.87% measured from outside while the app ran) |
 
-Neither case has been compared with Mission Center yet; it isn't installed.
+For the comparison with Mission Center, see M5.
 
 ### Where the first frame goes
 
@@ -163,7 +162,7 @@ window, the pointer off the table so rows update, 30 s.
 - A process's app comes from its cgroup (`app-<id>-<random>.scope` or `app-<id>@….service`),
   read when the collector first sees the process and again on every scan for its first five
   seconds, since a launcher moves a new app into its scope just after starting it.
-- Mission Center comparison with `pidstat` is still to do: neither is installed here.
+- Mission Center comparison: see M5.
 
 ## M3: GPU (2026-12-07)
 
@@ -210,4 +209,51 @@ never makes the collector scan processes while it sits on the panel.
 - A `Shape` takes its implicit size from its path's bounding box. Placed directly in a
   layout, with a path that follows the item's size, that never settles and hangs the scene;
   the sparklines therefore always fill a plain sized `Item`.
-- Mission Center comparison: still not done (Mission Center and `pidstat` aren't installed).
+- Mission Center comparison: see M5.
+
+## M5: Polish and packaging (2026-12-07)
+
+### Update rate
+
+The rate is the collector's (`SetTick`, saved in `~/.config/kounter/collector.conf`); the
+history rings resize to keep an hour at any rate. `--measure 20`, about 620 processes:
+
+| Tick | Widgets only (no process scan) | App open (process scan) | RSS |
+|---|---|---|---|
+| 250 ms | 0.31% | 2.70% | 31 MB |
+| 1 s (default) | 0.07% | 0.71% | 30 MB |
+| 5 s | 0.01% | 0.17% | 30 MB |
+
+Cost is linear in the rate: a process scan is about 7 ms of CPU whatever the tick. 250 ms
+is offered for watching something closely, not as a setting to leave on.
+
+### Tray
+
+`kounter-tray` (three StatusNotifierItems: CPU, memory, GPU, each redrawn every tick from
+`Summary()` and a five-sample `History()`), 30 s at 1 s: **0.17%** of a core, 9 MB RSS;
+the collector meanwhile 0.10% (no process scan).
+
+### Against Mission Center
+
+Mission Center 1.2.0 (Flathub, installed for the test with `flatpak install --user` and
+removed afterwards) on its default Performance page, against Kounter on its Overview, both
+windows open and on screen, 30 s each at a 1 s update, CPU time read from
+`/proc/[pid]/stat` (sum of every process of each):
+
+| | CPU, % of one core | RSS |
+|---|---|---|
+| Mission Center (`missioncenter` 2.70%, `missioncenter-magpie` gatherer 8.40%) | **11.10%** | 339 + 139 MB |
+| Kounter (`kounter` 0.50%, `kounter-collector` 0.77%, scanning processes for the Overview's table) | **1.27%** | 198 + 31 MB |
+
+About nine times less CPU, three quarters of Mission Center's in its gatherer. Mission
+Center's other pages weren't measured.
+
+### Real window
+
+`tools/window-test.py --measure` with the settings, accent watcher and tick-following graphs
+in: 19/19 checks pass; Processes screen for 30 s, app 0.63%, collector 0.70%.
+
+### Accent
+
+The app polls kdeglobals' modification time every 2 s while the window is shown and re-reads
+the file only when it changes: a `stat` call, nothing measurable.

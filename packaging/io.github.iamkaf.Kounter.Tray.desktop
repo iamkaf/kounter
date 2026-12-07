@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Kounter Tray Icons
+GenericName=System Monitor Tray Icons
+Comment=CPU, memory and GPU load in the system tray
+Exec=kounter-tray
+Icon=io.github.iamkaf.Kounter
+Terminal=false
+Categories=System;Monitor;
+Keywords=cpu;memory;gpu;tray;
+NoDisplay=false
+X-KDE-autostart-phase=2

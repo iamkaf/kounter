@@ -5,7 +5,7 @@ Documentation=https://github.com/iamkaf/kounter
 [Service]
 Type=dbus
 BusName=io.github.iamkaf.Kounter
-ExecStart=/usr/bin/kounter-collector
+ExecStart=@bindir@/kounter-collector
 Restart=on-failure
 NoNewPrivileges=yes
 

@@ -247,6 +247,37 @@ impl Collector {
         self.tick
     }
 
+    /// Sample every `tick` from now on (clamped to 250 ms – 5 s). The history keeps an hour:
+    /// its rings grow or shrink to the new rate, keeping their newest samples, which were
+    /// taken at the old rate.
+    pub fn set_tick(&mut self, tick: Duration) -> Duration {
+        let tick = tick.clamp(MIN_TICK, MAX_TICK);
+        if tick == self.tick {
+            return tick;
+        }
+        self.tick = tick;
+        let capacity = samples_in(HISTORY, tick);
+        for ring in [
+            &mut self.hist_cpu,
+            &mut self.hist_mem,
+            &mut self.hist_swap,
+            &mut self.hist_net_down,
+            &mut self.hist_net_up,
+            &mut self.hist_gpu,
+            &mut self.hist_gpu_mem,
+        ] {
+            ring.resize(capacity);
+        }
+        for ring in &mut self.hist_threads {
+            ring.resize(capacity);
+        }
+        let watch = samples_in(SPARKLINE, tick);
+        for w in self.watched.values_mut() {
+            w.cpu.resize(watch);
+        }
+        tick
+    }
+
     pub fn seq(&self) -> u64 {
         self.seq
     }

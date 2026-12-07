@@ -1,0 +1,77 @@
+#!/bin/sh
+# Install Kounter from a release build (cargo build --release --locked).
+#
+#   packaging/install.sh                  # into ~/.local, for you alone
+#   sudo packaging/install.sh --system    # into /usr/local
+#   PREFIX=/usr DESTDIR=… packaging/install.sh --system   # what the RPM does
+#   packaging/install.sh --uninstall      # (or --system --uninstall) remove it again
+#
+# Nothing is started or enabled; see the README for that.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$here")
+target=${CARGO_TARGET_DIR:-$root/target}/release
+
+system=false
+uninstall=false
+for arg in "$@"; do
+    case $arg in
+        --system) system=true ;;
+        --uninstall) uninstall=true ;;
+        *) echo "usage: $0 [--system] [--uninstall]" >&2; exit 2 ;;
+    esac
+done
+
+if $system; then
+    prefix=${PREFIX:-/usr/local}
+    units=$prefix/lib/systemd/user
+else
+    prefix=${PREFIX:-$HOME/.local}
+    # systemd and D-Bus look under $XDG_DATA_HOME (~/.local/share) for user units and services.
+    units=$prefix/share/systemd/user
+fi
+dest=${DESTDIR:-}
+bindir=$prefix/bin
+share=$prefix/share
+id=io.github.iamkaf.Kounter
+plasmoid=$share/plasma/plasmoids/io.github.iamkaf.kounter
+
+files="$bindir/kounter $bindir/kounter-collector $bindir/kounter-tray
+$units/kounter-collector.service
+$share/dbus-1/services/$id.service
+$share/applications/$id.desktop
+$share/applications/$id.Tray.desktop
+$share/icons/hicolor/scalable/apps/$id.svg"
+
+if $uninstall; then
+    for f in $files; do rm -f "$dest$f"; done
+    rm -rf "$dest$plasmoid"
+    echo "Removed Kounter from $prefix."
+    exit 0
+fi
+
+for bin in kounter kounter-collector kounter-tray; do
+    if [ ! -x "$target/$bin" ]; then
+        echo "$target/$bin is missing: run cargo build --release --locked first." >&2
+        exit 1
+    fi
+done
+
+install -Dm755 -t "$dest$bindir" "$target/kounter" "$target/kounter-collector" "$target/kounter-tray"
+# The unit and the D-Bus service name the collector by its installed path.
+for f in kounter-collector.service:"$units" "$id.service":"$share/dbus-1/services"; do
+    name=${f%%:*}
+    dir=${f#*:}
+    mkdir -p "$dest$dir"
+    sed "s|@bindir@|$bindir|g" "$here/$name" > "$dest$dir/$name"
+    chmod 644 "$dest$dir/$name"
+done
+install -Dm644 -t "$dest$share/applications" "$here/$id.desktop" "$here/$id.Tray.desktop"
+install -Dm644 -t "$dest$share/icons/hicolor/scalable/apps" "$here/$id.svg"
+rm -rf "$dest$plasmoid"
+mkdir -p "$dest$plasmoid"
+cp -r "$root/plasmoid/." "$dest$plasmoid/"
+find "$dest$plasmoid" -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
+
+echo "Installed Kounter into $prefix."

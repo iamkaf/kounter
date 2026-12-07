@@ -1,0 +1,5 @@
+# Starts the collector when the app, a panel widget or the tray first calls it.
+[D-BUS Service]
+Name=io.github.iamkaf.Kounter
+Exec=@bindir@/kounter-collector
+SystemdService=kounter-collector.service
