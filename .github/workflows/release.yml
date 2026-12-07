@@ -25,7 +25,7 @@ jobs:
           dnf -y install git rpm-build rpmdevtools cargo 'rust >= 1.100' gcc \
             'pkgconfig(xcb)' 'pkgconfig(xkbcommon-x11)' 'pkgconfig(wayland-client)' \
             'pkgconfig(fontconfig)' 'pkgconfig(freetype2)' systemd-rpm-macros \
-            desktop-file-utils gh
+            desktop-file-utils gh cpio
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
@@ -42,9 +42,10 @@ jobs:
         run: |
           version=${TAG#v}
           name=kounter-$version-x86_64-linux
-          bins=$(dirname "$(find ~/rpmbuild/BUILD -path '*/target/release/kounter' -type f | head -1)")
-          mkdir -p "$name/bin"
-          cp "$bins/kounter" "$bins/kounter-collector" "$bins/kounter-tray" "$name/bin/"
+          # rpmbuild removes its build directory; take the binaries from the package.
+          mkdir -p rpm-root "$name/bin"
+          rpm2cpio ~/rpmbuild/RPMS/x86_64/kounter-[0-9]*.rpm | (cd rpm-root && cpio -idm --quiet)
+          cp rpm-root/usr/bin/kounter rpm-root/usr/bin/kounter-collector rpm-root/usr/bin/kounter-tray "$name/bin/"
           cp -r packaging plasmoid README.md LICENSE-MIT LICENSE-APACHE "$name/"
           tar czf "$name.tar.gz" "$name"
       - name: Publish
