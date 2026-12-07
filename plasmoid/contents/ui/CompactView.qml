@@ -71,6 +71,15 @@ Item {
         }
     }
 
+    // The widest text each slot can hold, so the widget keeps its width as the numbers change
+    // and doesn't push its neighbours around the panel. Digits are tabular, so 8s stand for any.
+    TextMetrics { id: percentWidth; font: root.numberFont; text: "100%" }
+    TextMetrics { id: extraWidth; font: root.smallFont; text: "100°" }
+    TextMetrics { id: downWidth; font: root.size === "small" ? root.numberFont : root.smallFont; text: "↓88.8" }
+    TextMetrics { id: upWidth; font: root.smallFont; text: "↑88.8" }
+    TextMetrics { id: unitWidth; font: root.smallFont; text: "MB/s" }
+    TextMetrics { id: unitWidthG; font: root.smallFont; text: "GB/s" }
+
     // The number; network shows both directions.
     component Value: Item {
         id: valueItem
@@ -83,12 +92,14 @@ Item {
             visible: !(root.metric === "network" && root.info.available)
             spacing: 4
             Text {
+                width: Math.max(Math.ceil(implicitWidth), Math.ceil(percentWidth.advanceWidth) + 1)
                 text: root.info.value
                 font: root.numberFont
                 color: Kirigami.Theme.textColor
             }
             Text {
                 visible: text !== "" && root.size !== "small"
+                width: Math.max(Math.ceil(implicitWidth), Math.ceil(extraWidth.advanceWidth) + 1)
                 anchors.baseline: parent.children[0].baseline
                 text: root.info.extra
                 font: root.smallFont
@@ -104,12 +115,14 @@ Item {
             Column {
                 anchors.verticalCenter: parent.verticalCenter
                 Text {
+                    width: Math.max(Math.ceil(implicitWidth), Math.ceil(downWidth.advanceWidth) + 1)
                     text: "↓" + root.info.ratePair[0]
                     font: root.size === "small" ? root.numberFont : root.smallFont
                     color: Kirigami.Theme.textColor
                 }
                 Text {
                     visible: root.size !== "small"
+                    width: Math.max(Math.ceil(implicitWidth), Math.ceil(upWidth.advanceWidth) + 1)
                     text: "↑" + root.info.ratePair[1]
                     font: root.smallFont
                     color: Kirigami.Theme.textColor
@@ -119,6 +132,7 @@ Item {
             Text {
                 visible: !valueItem.stacked
                 anchors.verticalCenter: parent.verticalCenter
+                width: Math.max(Math.ceil(implicitWidth), Math.ceil(Math.max(unitWidth.advanceWidth, unitWidthG.advanceWidth)) + 1)
                 text: root.info.ratePair[2]
                 font: root.smallFont
                 color: Kirigami.Theme.textColor

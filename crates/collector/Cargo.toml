@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-kounter-proto = { version = "0.1.0", path = "../proto" }
+kounter-proto = { version = "0.1.1", path = "../proto" }
 libc = "0.2.191"
 nvml-wrapper = "0.13.0"
 zbus = "6.6.0"
