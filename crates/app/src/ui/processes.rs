@@ -1,0 +1,982 @@
+//! The Processes screen: the table and its filters, and the details pane with the actions.
+
+use super::{DASH, Kounter, Page, card, label, mono};
+use crate::actions::{self, PRIORITIES, Signal};
+use crate::client::Detail;
+use crate::format;
+use crate::graph::Graph;
+use crate::procs::{self, Column as Col, Options, Row, Sort, View};
+use crate::theme::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    App, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+};
+use gpui_component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
+use gpui_component::{Icon, IconName, Sizable as _, Size};
+use kounter_proto::ProcessInfo;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// How long after "End process" to offer "Force quit" if the process is still there.
+const GRACE: Duration = Duration::from_secs(3);
+const ROW_HEIGHT: f32 = 36.;
+/// The details pane's width.
+const PANE_WIDTH: f32 = 360.;
+
+/// The rows of the process table, and how they're laid out.
+pub struct ProcessTable {
+    /// The latest list, as the collector sent it.
+    list: Vec<ProcessInfo>,
+    /// What each row shows. While the order is held, rows whose process exited keep their
+    /// last values here, marked with state `X`.
+    shown: HashMap<u32, ProcessInfo>,
+    rows: Vec<Row>,
+    pub(super) opts: Options,
+    /// Keep the rows in place (the pointer is over the table).
+    hold: bool,
+    pub(super) selected: Option<u32>,
+    /// A list has arrived at least once.
+    loaded: bool,
+}
+
+impl ProcessTable {
+    pub fn new(uid: u32) -> Self {
+        Self {
+            list: Vec::new(),
+            shown: HashMap::new(),
+            rows: Vec::new(),
+            opts: Options {
+                view: View::Tree,
+                sort: Sort::default(),
+                gpu_only: false,
+                mine_only: false,
+                uid,
+                expanded: HashSet::new(),
+                expand_all: false,
+            },
+            hold: false,
+            selected: None,
+            loaded: false,
+        }
+    }
+
+    pub fn set_processes(&mut self, list: Vec<ProcessInfo>) {
+        self.loaded = true;
+        let mut shown: HashMap<u32, ProcessInfo> =
+            list.iter().map(|p| (p.pid, p.clone())).collect();
+        if self.hold {
+            for row in &self.rows {
+                if !shown.contains_key(&row.pid)
+                    && let Some(mut gone) = self.shown.remove(&row.pid)
+                {
+                    gone.state = b'X';
+                    gone.cpu = 0.0;
+                    shown.insert(row.pid, gone);
+                }
+            }
+        }
+        self.shown = shown;
+        self.list = list;
+        // Holding still is for rows the pointer is over; with none yet, take the first list.
+        if !self.hold || self.rows.is_empty() {
+            self.relayout();
+        }
+    }
+
+    pub fn relayout(&mut self) {
+        self.rows = procs::rows(&self.list, &self.opts);
+    }
+
+    pub fn set_hold(&mut self, hold: bool) {
+        if self.hold != hold {
+            self.hold = hold;
+            if !hold {
+                self.shown = self.list.iter().map(|p| (p.pid, p.clone())).collect();
+                self.relayout();
+            }
+        }
+    }
+
+    pub fn held(&self) -> bool {
+        self.hold
+    }
+
+    pub fn pid_at(&self, row_ix: usize) -> Option<u32> {
+        self.rows.get(row_ix).map(|r| r.pid)
+    }
+
+    pub fn row_of(&self, pid: u32) -> Option<usize> {
+        self.rows.iter().position(|r| r.pid == pid)
+    }
+
+    pub fn process(&self, pid: u32) -> Option<&ProcessInfo> {
+        self.shown.get(&pid)
+    }
+
+    fn toggle(&mut self, pid: u32) {
+        if !self.opts.expanded.remove(&pid) {
+            self.opts.expanded.insert(pid);
+        }
+        self.relayout();
+    }
+
+    fn info(&self, row_ix: usize) -> Option<(&Row, &ProcessInfo)> {
+        let row = self.rows.get(row_ix)?;
+        Some((row, self.shown.get(&row.pid)?))
+    }
+}
+
+/// Point the table's selection at the selected process's row, wherever it is now.
+pub(super) fn reselect(
+    state: &mut TableState<ProcessTable>,
+    cx: &mut Context<TableState<ProcessTable>>,
+) {
+    let row = state
+        .delegate()
+        .selected
+        .and_then(|pid| state.delegate().row_of(pid));
+    match row {
+        Some(ix) if state.selected_row() != Some(ix) => state.set_selected_row(ix, cx),
+        Some(_) => {}
+        None if state.selected_row().is_some() => state.clear_selection(cx),
+        None => {}
+    }
+}
+
+fn column_width(c: Col) -> f32 {
+    match c {
+        Col::Name => 300.,
+        Col::Pid => 84.,
+        Col::Cpu => 84.,
+        Col::Memory => 96.,
+        Col::Gpu => 64.,
+        Col::Disk => 100.,
+        Col::Threads => 80.,
+    }
+}
+
+impl TableDelegate for ProcessTable {
+    fn columns_count(&self, _: &App) -> usize {
+        Col::ALL.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        let c = Col::ALL[col_ix];
+        let sort = match self.opts.sort {
+            Sort { column, descending } if column == c => {
+                if descending {
+                    ColumnSort::Descending
+                } else {
+                    ColumnSort::Ascending
+                }
+            }
+            _ => ColumnSort::Default,
+        };
+        Column::new(c.label(), c.label())
+            .width(px(column_width(c)))
+            .min_width(px(if c == Col::Name { 160. } else { 56. }))
+            .sort(sort)
+            .p_0()
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let column = Col::ALL[col_ix];
+        self.opts.sort = match sort {
+            ColumnSort::Descending => Sort {
+                column,
+                descending: true,
+            },
+            ColumnSort::Ascending => Sort {
+                column,
+                descending: false,
+            },
+            ColumnSort::Default => Sort::default(),
+        };
+        self.relayout();
+        cx.defer_in(window, move |state, _, cx| {
+            // Back to the default: show the CPU column's arrow again.
+            if sort == ColumnSort::Default {
+                state.refresh(cx);
+            }
+            reselect(state, cx);
+        });
+    }
+
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let c = Col::ALL[col_ix];
+        div()
+            .pl(px(if c == Col::Name { 16. } else { 12. }))
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla(if self.opts.sort.column == c {
+                TEXT
+            } else {
+                MUTED
+            }))
+            .child(c.label())
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let pid = self.rows.get(row_ix).map_or(0, |r| r.pid);
+        div()
+            .id(("process", pid))
+            .debug_selector(move || format!("process {pid}"))
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let Some((&row, p)) = self.info(row_ix) else {
+            return div().into_any_element();
+        };
+        let exited = p.state == b'X';
+        let cell = div()
+            .size_full()
+            .flex()
+            .items_center()
+            .px(px(12.))
+            .text_size(px(13.))
+            .when(exited, |d| d.opacity(0.45));
+        let number = |d: Div| d.font_family(MONO);
+        match Col::ALL[col_ix] {
+            Col::Name => {
+                let indent = 6. + f32::from(row.depth) * 22.;
+                let pid = row.pid;
+                let disclosure = div()
+                    .id(("toggle", pid))
+                    .debug_selector(move || format!("toggle {pid}"))
+                    .w(px(10.))
+                    .h_full()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .text_size(px(10.))
+                    .text_color(hsla(MUTED))
+                    .when(row.children > 0, |d| {
+                        d.cursor_pointer()
+                            .child(if row.expanded { "▾" } else { "▸" })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |state, _, _, cx| {
+                                    cx.stop_propagation();
+                                    state.delegate_mut().toggle(pid);
+                                    reselect(state, cx);
+                                    cx.notify();
+                                }),
+                            )
+                    });
+                let app = (self.opts.view == View::Apps && row.depth == 0 && !p.app.is_empty())
+                    .then(|| p.app.clone());
+                cell.pl(px(indent))
+                    .gap(px(6.))
+                    .child(disclosure)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .map(|d| {
+                                if row.depth == 0 {
+                                    d.font_weight(FontWeight::MEDIUM)
+                                } else {
+                                    d.text_color(hsla(TEXT_2))
+                                }
+                            })
+                            .child(p.name.clone()),
+                    )
+                    .when_some(app, |d, app| {
+                        d.child(
+                            div()
+                                .flex_shrink(1.)
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(hsla(MUTED))
+                                .child(app),
+                        )
+                    })
+                    .when(exited, |d| d.child(label("exited")))
+                    .into_any_element()
+            }
+            Col::Pid => number(cell)
+                .text_color(hsla(MUTED))
+                .child(p.pid.to_string())
+                .into_any_element(),
+            Col::Cpu => number(cell)
+                .bg(alpha(ACCENT_CPU, cpu_shade(p.cpu)))
+                .child(format::percent(p.cpu))
+                .into_any_element(),
+            Col::Memory => number(cell)
+                .child(format::bytes(p.memory))
+                .into_any_element(),
+            Col::Gpu => number(cell)
+                .child(if p.gpu < 0.0 {
+                    DASH.to_owned()
+                } else {
+                    format!("{:.0}%", p.gpu)
+                })
+                .into_any_element(),
+            Col::Disk => number(cell)
+                .text_color(hsla(MUTED))
+                .child(if p.disk <= 0.0 {
+                    DASH.to_owned()
+                } else {
+                    format::rate(p.disk)
+                })
+                .into_any_element(),
+            Col::Threads => number(cell)
+                .text_color(hsla(MUTED))
+                .child(p.threads.to_string())
+                .into_any_element(),
+        }
+    }
+
+    fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {
+        let Some((_, p)) = self.info(row_ix) else {
+            return String::new();
+        };
+        match Col::ALL[col_ix] {
+            Col::Name => p.name.clone(),
+            Col::Pid => p.pid.to_string(),
+            Col::Cpu => format::percent(p.cpu),
+            Col::Memory => format::bytes(p.memory),
+            Col::Gpu => format!("{:.0}", p.gpu),
+            Col::Disk => format::rate(p.disk),
+            Col::Threads => p.threads.to_string(),
+        }
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let text = if !self.loaded {
+            "Waiting for the collector…"
+        } else if self.opts.gpu_only {
+            "No process is using the GPU. (GPU readings arrive in a later version.)"
+        } else if self.opts.view == View::Apps {
+            "No desktop applications are running."
+        } else {
+            "No matching processes."
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(label(text))
+    }
+}
+
+/// The CPU cell's background opacity: the mockup's shades, full at 40% of the machine.
+fn cpu_shade(cpu: f64) -> f32 {
+    (cpu / 40.0).clamp(0.0, 0.6) as f32
+}
+
+/// What the action area of the details pane shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pane {
+    #[default]
+    Buttons,
+    ConfirmEnd,
+    ConfirmKill,
+    Priority,
+}
+
+/// The Processes screen's own state.
+pub struct ProcessesState {
+    pub pane: Pane,
+    /// The outcome of the last action, for the selected process.
+    pub notice: Option<(u32, String)>,
+    /// A process sent "End" and when, to offer "Force quit" if it lingers.
+    pub ended: Option<(u32, u64, Instant)>,
+}
+
+impl ProcessesState {
+    pub fn new() -> Self {
+        Self {
+            pane: Pane::Buttons,
+            notice: None,
+            ended: None,
+        }
+    }
+}
+
+fn chip(id: &'static str, text: &'static str, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || format!("chip {text}"))
+        .h(px(30.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .rounded(px(15.))
+        .border_1()
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .map(|d| {
+            if on {
+                d.bg(hsla(SURFACE_2))
+                    .text_color(gpui::white())
+                    .border_color(hsla(CHIP_ON_LINE))
+            } else {
+                d.text_color(hsla(TEXT_2))
+                    .border_color(hsla(KBD_LINE))
+                    .hover(|s| s.bg(hsla(SURFACE)))
+            }
+        })
+        .child(text)
+}
+
+fn button(id: impl Into<SharedString>, text: impl Into<SharedString>) -> Stateful<Div> {
+    styled_button(id, text, false)
+}
+
+/// The red button that ends a process.
+fn danger(id: impl Into<SharedString>, text: impl Into<SharedString>) -> Stateful<Div> {
+    styled_button(id, text, true)
+}
+
+fn styled_button(
+    id: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    danger: bool,
+) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let selector = format!("button {id}");
+    let (bg, line, fg, hover) = if danger {
+        (DANGER_BG, DANGER_LINE, DANGER_TEXT, 0x4A2328)
+    } else {
+        (SURFACE_2, KBD_LINE, TEXT, TRACK)
+    };
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .h(px(34.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .rounded(CONTROL_RADIUS)
+        .border_1()
+        .border_color(hsla(line))
+        .bg(hsla(bg))
+        .text_color(hsla(fg))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hsla(hover)))
+        .child(text.into())
+}
+
+fn tile(name: &'static str, value: String) -> Div {
+    card()
+        .rounded(CONTROL_RADIUS)
+        .px(px(12.))
+        .py(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .min_w_0()
+        .child(label(name).text_size(px(11.)))
+        .child(
+            mono()
+                .text_size(px(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .truncate()
+                .child(value),
+        )
+}
+
+impl Kounter {
+    /// The title bar's left side on this screen.
+    pub(super) fn processes_heading(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let counts = self
+            .data
+            .summary
+            .as_ref()
+            .and_then(|s| Some((s.processes?, s.threads?)))
+            .map(|(p, t)| format!("{p} · {} threads", format::grouped(u64::from(t))))
+            .unwrap_or_default();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .id("back")
+                    .debug_selector(|| "back".to_owned())
+                    .flex()
+                    .p(px(2.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_color(hsla(MUTED))
+                    .hover(|s| s.text_color(hsla(TEXT)))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.go(Page::Overview, window, cx)),
+                    )
+                    .child(Icon::new(IconName::ChevronLeft).with_size(px(18.))),
+            )
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Processes"),
+            )
+            .child(
+                mono()
+                    .text_size(px(12.))
+                    .text_color(hsla(MUTED))
+                    .child(counts),
+            )
+    }
+
+    pub(super) fn processes_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let table = self.table.read(cx).delegate();
+        let opts = &table.opts;
+        let sort = format!(
+            "Sorted by {}",
+            if opts.sort.column == Col::Pid {
+                "PID".to_owned()
+            } else {
+                opts.sort.column.label().to_owned()
+            }
+        );
+        let status = if table.held() {
+            format!("{sort} · paused while the pointer is over the list")
+        } else {
+            format!("{sort} · updates pause while hovering")
+        };
+        let views = View::ALL.map(|view| {
+            chip(view.label(), view.label(), opts.view == view).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.table.update(cx, |t, cx| {
+                        t.delegate_mut().opts.view = view;
+                        t.delegate_mut().relayout();
+                        reselect(t, cx);
+                        cx.notify();
+                    });
+                    cx.notify();
+                },
+            ))
+        });
+        let toggle = |id, text, on: bool, set: fn(&mut Options)| {
+            chip(id, text, on).on_click(cx.listener(move |this, _, _, cx| {
+                this.table.update(cx, |t, cx| {
+                    set(&mut t.delegate_mut().opts);
+                    t.delegate_mut().relayout();
+                    reselect(t, cx);
+                    cx.notify();
+                });
+                cx.notify();
+            }))
+        };
+        let chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .px(px(16.))
+            .py(px(12.))
+            .border_b_1()
+            .border_color(hsla(LINE_SOFT))
+            .children(views)
+            .child(div().w(px(1.)).h(px(20.)).mx(px(4.)).bg(hsla(LINE)))
+            .child(toggle("gpu", "Uses GPU", opts.gpu_only, |o| {
+                o.gpu_only = !o.gpu_only
+            }))
+            .child(toggle("mine", "Mine", opts.mine_only, |o| {
+                o.mine_only = !o.mine_only
+            }))
+            .child(div().flex_1())
+            .child(label(status));
+        let list = div()
+            .id("process-list")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                let hovered = *hovered;
+                this.table.update(cx, |t, cx| {
+                    t.delegate_mut().set_hold(hovered);
+                    if !hovered {
+                        reselect(t, cx);
+                    }
+                    cx.notify();
+                });
+                cx.notify();
+            }))
+            .child(
+                DataTable::new(&self.table)
+                    .with_size(Size::Size(px(ROW_HEIGHT)))
+                    .header_row_height(px(40.))
+                    .stripe(false)
+                    .bordered(false)
+                    .accessibility_label("Processes"),
+            );
+        div().size_full().flex().flex_col().child(chips).child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(list)
+                .child(self.details_pane(cx)),
+        )
+    }
+
+    fn details_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane = div()
+            .id("details")
+            .w(px(PANE_WIDTH))
+            .flex_none()
+            .h_full()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(hsla(LINE_SOFT))
+            .p(px(20.))
+            .flex()
+            .flex_col()
+            .gap(px(16.));
+        let selected = self.table.read(cx).delegate().selected;
+        let Some(pid) = selected else {
+            return pane.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(label("Select a process to see more.")),
+            );
+        };
+        let detail = self.data.detail.as_ref().filter(|d| d.pid == pid);
+        let Some(d) = detail else {
+            let name = self
+                .table
+                .read(cx)
+                .delegate()
+                .process(pid)
+                .filter(|p| p.state != b'X')
+                .map(|p| p.name.clone());
+            return pane.child(heading(
+                name.clone().unwrap_or_else(|| format!("PID {pid}")),
+                if name.is_some() && self.data.detail_pid != Some(pid) {
+                    "Loading…".to_owned()
+                } else {
+                    "This process has exited.".to_owned()
+                },
+            ));
+        };
+        let parent = match &d.parent_name {
+            Some(name) => format!("PID {} · parent {} ({name})", d.pid, d.ppid),
+            None => format!("PID {} · parent {}", d.pid, d.ppid),
+        };
+        let cmdline = if d.cmdline.is_empty() {
+            format!("[{}]", d.name)
+        } else {
+            d.cmdline.clone()
+        };
+        let own = d.uid == self.uid;
+        let unreadable = || DASH.to_owned();
+        let tiles = [
+            tile(
+                if d.pss.is_some() {
+                    "Memory (PSS)"
+                } else {
+                    "Memory"
+                },
+                format::bytes(d.pss.unwrap_or(d.memory)),
+            ),
+            tile("Threads", d.threads.to_string()),
+            tile("Read", d.read.map(format::rate).unwrap_or_else(unreadable)),
+            tile(
+                "Write",
+                d.write.map(format::rate).unwrap_or_else(unreadable),
+            ),
+            tile(
+                "Started",
+                d.start_time.map(format::clock).unwrap_or_else(unreadable),
+            ),
+            tile("Nice", d.nice.to_string()),
+        ];
+        let slots = self
+            .data
+            .summary
+            .as_ref()
+            .map_or(60, |s| (60_000 / s.tick_ms.max(1)) as usize);
+        let graph = card()
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(label("CPU · last 60 s"))
+                    .child(mono().text_size(px(12.)).child(format::percent(d.cpu))),
+            )
+            .child(
+                div().h(px(48.)).child(
+                    Graph::new(hsla(ACCENT_CPU))
+                        .fill(0.12)
+                        .auto_scale(1.0)
+                        .render(d.cpu_history.clone(), slots),
+                ),
+            );
+        let notice = self
+            .processes
+            .notice
+            .as_ref()
+            .filter(|(p, _)| *p == pid)
+            .map(|(_, text)| text.clone());
+        pane.child(heading(d.name.clone(), parent))
+            .child(
+                mono()
+                    .text_size(px(12.))
+                    .text_color(hsla(TEXT_2))
+                    .bg(hsla(BG))
+                    .border_1()
+                    .border_color(hsla(INSET_LINE))
+                    .rounded(CONTROL_RADIUS)
+                    .p(px(10.))
+                    .line_height(px(18.))
+                    .child(cmdline),
+            )
+            .child(div().flex().flex_col().gap(px(8.)).children({
+                let mut tiles = tiles.into_iter().map(|t| t.flex_1().flex_basis(px(0.)));
+                std::iter::from_fn(move || {
+                    let first = tiles.next()?;
+                    Some(div().flex().gap(px(8.)).child(first).children(tiles.next()))
+                })
+            }))
+            .child(graph)
+            .child(if own {
+                self.actions(d, cx).into_any_element()
+            } else {
+                label(format!(
+                    "Owned by {}: Kounter only acts on your own processes.",
+                    if d.user.is_empty() {
+                        "another user"
+                    } else {
+                        &d.user
+                    }
+                ))
+                .into_any_element()
+            })
+            .when_some(notice, |p, text| {
+                p.child(label(text).text_color(hsla(DANGER_TEXT)))
+            })
+    }
+
+    fn actions(&self, d: &Detail, cx: &mut Context<Self>) -> impl IntoElement {
+        let pid = d.pid;
+        let row = div().flex().flex_wrap().items_center().gap(px(8.));
+        match self.processes.pane {
+            Pane::Buttons => {
+                let lingering = self.processes.ended.is_some_and(|(p, start, at)| {
+                    p == pid && Some(start) == d.start_time && at.elapsed() >= GRACE
+                });
+                let stopped = d.stopped();
+                row.child(
+                    button("suspend", if stopped { "Resume" } else { "Suspend" }).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let signal = if stopped {
+                                Signal::Resume
+                            } else {
+                                Signal::Suspend
+                            };
+                            this.act(pid, |pid| actions::signal(pid, signal), cx);
+                        }),
+                    ),
+                )
+                .child(
+                    button("priority", "Priority…").on_click(cx.listener(|this, _, _, cx| {
+                        this.processes.pane = Pane::Priority;
+                        cx.notify();
+                    })),
+                )
+                .child(div().flex_1())
+                .child(if lingering {
+                    danger("force-quit", "Force quit")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.processes.pane = Pane::ConfirmKill;
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                } else {
+                    danger("end", "End process")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.processes.pane = Pane::ConfirmEnd;
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .into_any_element()
+            }
+            Pane::ConfirmEnd | Pane::ConfirmKill => {
+                let kill = self.processes.pane == Pane::ConfirmKill;
+                let question = if kill {
+                    format!(
+                        "Force {} to quit? It gets no chance to save anything.",
+                        d.name
+                    )
+                } else {
+                    format!("End {}? Unsaved work in it may be lost.", d.name)
+                };
+                let start = d.start_time.unwrap_or(0);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(12.))
+                    .rounded(CONTROL_RADIUS)
+                    .border_1()
+                    .border_color(hsla(DANGER_LINE))
+                    .child(div().text_size(px(13.)).child(question))
+                    .child(
+                        row.child(label("Enter confirms · Esc cancels"))
+                            .child(div().flex_1())
+                            .child(button("cancel", "Cancel").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.processes.pane = Pane::Buttons;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(
+                                danger("confirm", if kill { "Force quit" } else { "End process" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.confirm(pid, start, kill, cx)
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            Pane::Priority => {
+                let tids = if d.tids.is_empty() {
+                    vec![pid]
+                } else {
+                    d.tids.clone()
+                };
+                let current = d.nice;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(label("Priority (nice value)"))
+                    .child(row.children(PRIORITIES.iter().map(|&(name, nice)| {
+                        let tids = tids.clone();
+                        button(format!("nice {nice}"), format!("{name} ({nice})"))
+                            .when(nice == current, |b| {
+                                b.border_color(hsla(ACCENT_CPU)).text_color(gpui::white())
+                            })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.processes.pane = Pane::Buttons;
+                                let tids = tids.clone();
+                                this.act(pid, move |_| actions::set_nice(&tids, nice), cx);
+                            }))
+                    })))
+                    .child(
+                        div()
+                            .flex()
+                            .child(button("cancel", "Cancel").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.processes.pane = Pane::Buttons;
+                                    cx.notify();
+                                },
+                            ))),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// Ending (or, with `kill`, force-quitting) confirmed.
+    fn confirm(&mut self, pid: u32, start: u64, kill: bool, cx: &mut Context<Self>) {
+        self.processes.pane = Pane::Buttons;
+        let signal = if kill { Signal::Kill } else { Signal::End };
+        if self.act(pid, |pid| actions::signal(pid, signal), cx) && !kill {
+            self.processes.ended = Some((pid, start, Instant::now()));
+        }
+    }
+
+    /// Delete, Enter and Escape on the Processes screen. Returns whether the key was used.
+    pub(super) fn processes_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(d) = self
+            .data
+            .detail
+            .as_ref()
+            .filter(|d| Some(d.pid) == self.table.read(cx).delegate().selected)
+        else {
+            return false;
+        };
+        let (pid, start, own) = (d.pid, d.start_time.unwrap_or(0), d.uid == self.uid);
+        match (key, self.processes.pane) {
+            ("delete", Pane::Buttons) if own => self.processes.pane = Pane::ConfirmEnd,
+            ("enter", Pane::ConfirmEnd) => self.confirm(pid, start, false, cx),
+            ("enter", Pane::ConfirmKill) => self.confirm(pid, start, true, cx),
+            ("escape", pane) if pane != Pane::Buttons => self.processes.pane = Pane::Buttons,
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// Run an action on `pid`, note a failure, and refresh the details. Returns success.
+    fn act(
+        &mut self,
+        pid: u32,
+        action: impl FnOnce(u32) -> std::io::Result<()>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let result = action(pid);
+        self.processes.notice = result.as_ref().err().map(|e| (pid, actions::describe(e)));
+        self.refresh_detail(cx);
+        cx.notify();
+        result.is_ok()
+    }
+}
+
+fn heading(name: String, subtitle: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(px(17.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .child(name),
+        )
+        .child(
+            mono()
+                .text_size(px(12.))
+                .text_color(hsla(MUTED))
+                .child(subtitle),
+        )
+}

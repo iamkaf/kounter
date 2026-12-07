@@ -1,9 +1,11 @@
 //! Kounter's desktop app: a view of what the collector serves on the session bus. It reads
 //! nothing from `/proc` or `/sys` itself.
 
+pub mod actions;
 pub mod client;
 pub mod format;
 pub mod graph;
+pub mod procs;
 pub mod theme;
 pub mod ui;
 

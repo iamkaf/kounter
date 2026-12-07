@@ -59,6 +59,74 @@ pub fn tick(ms: u32) -> String {
     }
 }
 
+/// A count with its thousands set apart: `3 948`.
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// When something started, in local time: `09:14` today, `3 Dec 09:14` earlier this year,
+/// `3 Dec 2025` before that.
+pub fn clock(epoch: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    match (local(epoch), local(now)) {
+        (Some(t), Some(n)) => clock_between(&t, &n),
+        _ => String::new(),
+    }
+}
+
+/// The parts of a local time that [`clock`] shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Local {
+    year: i32,
+    day_of_year: i32,
+    month: usize,
+    day: i32,
+    hour: i32,
+    minute: i32,
+}
+
+fn local(epoch: u64) -> Option<Local> {
+    let t = libc::time_t::try_from(epoch).ok()?;
+    // SAFETY: an all-zero tm is valid for localtime_r to overwrite.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call.
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return None;
+    }
+    Some(Local {
+        year: tm.tm_year + 1900,
+        day_of_year: tm.tm_yday,
+        month: usize::try_from(tm.tm_mon).ok()?.min(11),
+        day: tm.tm_mday,
+        hour: tm.tm_hour,
+        minute: tm.tm_min,
+    })
+}
+
+fn clock_between(t: &Local, now: &Local) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let time = format!("{:02}:{:02}", t.hour, t.minute);
+    if t.year == now.year && t.day_of_year == now.day_of_year {
+        time
+    } else if t.year == now.year {
+        format!("{} {} {time}", t.day, MONTHS[t.month])
+    } else {
+        format!("{} {} {}", t.day, MONTHS[t.month], t.year)
+    }
+}
+
 /// A CPU model name without the vendor's boilerplate: `AMD Ryzen 9 7900X 12-Core Processor`
 /// becomes `Ryzen 9 7900X`, `Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz` becomes `Core i7-8700K`.
 pub fn cpu_model(name: &str) -> String {
@@ -112,6 +180,37 @@ mod tests {
         assert_eq!(ghz(4870.0), "4.87 GHz");
         assert_eq!(tick(1000), "1 s");
         assert_eq!(tick(250), "250 ms");
+    }
+
+    #[test]
+    fn grouping() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(412), "412");
+        assert_eq!(grouped(3948), "3 948");
+        assert_eq!(grouped(1_234_567), "1 234 567");
+    }
+
+    #[test]
+    fn start_times() {
+        let at = |year, day_of_year, month, day, hour, minute| Local {
+            year,
+            day_of_year,
+            month,
+            day,
+            hour,
+            minute,
+        };
+        let now = at(2026, 339, 11, 6, 21, 0);
+        assert_eq!(clock_between(&at(2026, 339, 11, 6, 9, 14), &now), "09:14");
+        assert_eq!(
+            clock_between(&at(2026, 336, 11, 3, 14, 2), &now),
+            "3 Dec 14:02"
+        );
+        assert_eq!(
+            clock_between(&at(2025, 300, 9, 28, 1, 0), &now),
+            "28 Oct 2025"
+        );
+        assert!(!clock(0).is_empty());
     }
 
     #[test]

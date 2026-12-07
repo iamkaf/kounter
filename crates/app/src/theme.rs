@@ -1,7 +1,7 @@
 //! Design tokens from BRIEF.md §7, and the gpui-component theme built from them.
 
 use gpui::{App, Hsla, Pixels, Rgba, px, rgb};
-use gpui_component::{Theme, ThemeMode};
+use gpui_component::{Theme, ThemeMode, ThemeTokens};
 
 pub const BG: u32 = 0x0E0F12;
 pub const SURFACE: u32 = 0x15171B;
@@ -22,6 +22,10 @@ pub const OK: u32 = 0x6EE7A8;
 pub const DANGER_BG: u32 = 0x3A1E22;
 pub const DANGER_LINE: u32 = 0x5A2A30;
 pub const DANGER_TEXT: u32 = 0xFFC2C8;
+/// The selected row in a table.
+pub const SELECTED: u32 = 0x1A2530;
+/// A chosen chip's border.
+pub const CHIP_ON_LINE: u32 = 0x3A4A58;
 
 pub const SANS: &str = "Inter";
 pub const MONO: &str = "JetBrains Mono";
@@ -85,4 +89,17 @@ pub fn init(cx: &mut App) {
     c.secondary_hover = hsla(TRACK);
     c.secondary_foreground = hsla(TEXT);
     c.link = hsla(LINK);
+    c.table = hsla(BG);
+    c.table_head = hsla(BG);
+    c.table_head_foreground = hsla(MUTED);
+    c.table_row_border = hsla(LINE_SOFT);
+    c.table_hover = hsla(SURFACE);
+    c.table_active = hsla(SELECTED);
+    c.table_active_border = hsla(SELECTED);
+    c.table_even = hsla(BG);
+    c.scrollbar = gpui::transparent_black();
+    c.scrollbar_thumb = hsla(KBD_LINE);
+    c.scrollbar_thumb_hover = hsla(MUTED);
+    // Components read these tokens, not `colors`; bring them in line.
+    theme.tokens = ThemeTokens::from(&theme.colors);
 }

@@ -4,7 +4,7 @@
 //! appends each tick's summary; when it misses a tick (the window was hidden, the collector
 //! restarted) it fetches the hour again.
 
-use kounter_proto::{KounterProxy, ProcessInfo, metric, sort, summary};
+use kounter_proto::{KounterProxy, ProcessInfo, detail, metric, sort, summary};
 use std::collections::{HashMap, VecDeque};
 use zbus::OwnedVariant;
 
@@ -30,6 +30,7 @@ pub struct Summary {
     pub net_down: Option<f64>,
     pub net_up: Option<f64>,
     pub processes: Option<u32>,
+    pub threads: Option<u32>,
     pub collector_cpu: f64,
     pub collector_rss: u64,
     pub history_seconds: u32,
@@ -59,6 +60,7 @@ impl Summary {
             net_down: f64(summary::NET_DOWN),
             net_up: f64(summary::NET_UP),
             processes: u32(summary::PROCESSES),
+            threads: u32(summary::THREADS),
             collector_cpu: f64(summary::COLLECTOR_CPU).unwrap_or(0.0),
             collector_rss: u64(summary::COLLECTOR_RSS).unwrap_or(0),
             history_seconds: u32(summary::HISTORY_SECONDS).unwrap_or(0),
@@ -137,7 +139,109 @@ pub struct Data {
     pub net_down: Series,
     pub net_up: Series,
     pub threads: Vec<f64>,
-    pub top: Vec<ProcessInfo>,
+    /// The processes the current page asked for, by CPU use.
+    pub processes: Vec<ProcessInfo>,
+    /// The selected process, as of the last tick.
+    pub detail: Option<Detail>,
+    /// The process the last detail reply was about (`detail` is `None` if it had exited).
+    pub detail_pid: Option<u32>,
+}
+
+/// `ProcessDetail()`, decoded.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Detail {
+    pub pid: u32,
+    pub ppid: u32,
+    pub parent_name: Option<String>,
+    pub uid: u32,
+    pub user: String,
+    pub name: String,
+    pub cmdline: String,
+    pub app: String,
+    pub state: u8,
+    pub nice: i32,
+    pub threads: u32,
+    pub tids: Vec<u32>,
+    /// Seconds since the epoch.
+    pub start_time: Option<u64>,
+    pub cpu: f64,
+    pub cpu_history: Vec<f32>,
+    pub memory: u64,
+    pub pss: Option<u64>,
+    pub read: Option<f64>,
+    pub write: Option<f64>,
+}
+
+impl Detail {
+    fn from_map(m: &HashMap<String, OwnedVariant>) -> Self {
+        let string = |k| {
+            m.get(k)
+                .and_then(|v| v.downcast_ref::<String>().ok())
+                .unwrap_or_default()
+        };
+        let array = |k| m.get(k).and_then(|v| v.try_clone().ok());
+        Self {
+            pid: m
+                .get(detail::PID)
+                .and_then(|v| v.downcast_ref().ok())
+                .unwrap_or(0),
+            ppid: m
+                .get(detail::PPID)
+                .and_then(|v| v.downcast_ref().ok())
+                .unwrap_or(0),
+            parent_name: m
+                .get(detail::PARENT_NAME)
+                .and_then(|v| v.downcast_ref::<String>().ok()),
+            uid: m
+                .get(detail::UID)
+                .and_then(|v| v.downcast_ref().ok())
+                .unwrap_or(0),
+            user: string(detail::USER),
+            name: string(detail::NAME),
+            cmdline: string(detail::CMDLINE),
+            app: string(detail::APP),
+            state: m
+                .get(detail::STATE)
+                .and_then(|v| v.downcast_ref().ok())
+                .unwrap_or(b'?'),
+            nice: m
+                .get(detail::NICE)
+                .and_then(|v| v.downcast_ref().ok())
+                .unwrap_or(0),
+            threads: m
+                .get(detail::THREADS)
+                .and_then(|v| v.downcast_ref().ok())
+                .unwrap_or(0),
+            tids: array(detail::TIDS)
+                .and_then(|v| Vec::<u32>::try_from(v).ok())
+                .unwrap_or_default(),
+            start_time: m
+                .get(detail::START_TIME)
+                .and_then(|v| v.downcast_ref().ok()),
+            cpu: m
+                .get(detail::CPU)
+                .and_then(|v| v.downcast_ref().ok())
+                .unwrap_or(0.0),
+            cpu_history: array(detail::CPU_HISTORY)
+                .and_then(|v| Vec::<f64>::try_from(v).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| v as f32)
+                .collect(),
+            memory: m
+                .get(detail::MEMORY)
+                .and_then(|v| v.downcast_ref().ok())
+                .unwrap_or(0),
+            pss: m.get(detail::PSS).and_then(|v| v.downcast_ref().ok()),
+            read: m.get(detail::READ).and_then(|v| v.downcast_ref().ok()),
+            write: m.get(detail::WRITE).and_then(|v| v.downcast_ref().ok()),
+        }
+    }
+
+    /// Stopped by a signal (`SIGSTOP`) or a debugger.
+    pub fn stopped(&self) -> bool {
+        matches!(self.state, b'T' | b't')
+    }
 }
 
 /// What a view wants fetched on a tick.
@@ -145,9 +249,20 @@ pub struct Data {
 pub struct Want {
     /// The `seq` of the last summary applied, to spot a missed tick.
     pub last_seq: Option<u64>,
-    /// How many processes to fetch, by CPU use; 0 for none.
-    pub processes: u32,
+    /// Which processes to fetch, by CPU use.
+    pub processes: Processes,
     pub filter: String,
+    /// The process to fetch details of.
+    pub detail: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Processes {
+    #[default]
+    None,
+    /// The busiest few.
+    Top(u32),
+    All,
 }
 
 /// One tick's replies.
@@ -156,7 +271,9 @@ pub struct Update {
     summary: Summary,
     history: Option<[Vec<f64>; 4]>,
     threads: Vec<f64>,
-    top: Option<Vec<ProcessInfo>>,
+    processes: Option<Vec<ProcessInfo>>,
+    /// The process asked about, and its details unless it is gone.
+    detail: Option<(u32, Option<Detail>)>,
 }
 
 /// Ask the collector for what `want` needs. Runs off the main thread.
@@ -179,24 +296,44 @@ pub async fn fetch(proxy: KounterProxy<'static>, want: Want) -> zbus::Result<Upd
         None
     };
     let threads = proxy.per_thread_load().await?;
-    let top = if want.processes > 0 {
-        Some(
-            proxy
-                .processes(sort::CPU, &want.filter, want.processes)
-                .await?,
-        )
-    } else {
-        None
+    let limit = match want.processes {
+        Processes::None => None,
+        Processes::Top(n) => Some(n),
+        Processes::All => Some(0),
+    };
+    let processes = match limit {
+        Some(limit) => Some(proxy.processes(sort::CPU, &want.filter, limit).await?),
+        None => None,
+    };
+    let detail = match want.detail {
+        Some(pid) => Some((pid, detail(&proxy, pid).await?)),
+        None => None,
     };
     Ok(Update {
         summary,
         history,
         threads,
-        top,
+        processes,
+        detail,
     })
 }
 
+/// One process's details; `None` if it is gone.
+pub async fn detail(proxy: &KounterProxy<'static>, pid: u32) -> zbus::Result<Option<Detail>> {
+    match proxy.process_detail(pid).await {
+        Ok(m) => Ok(Some(Detail::from_map(&m))),
+        // The only error the method returns is "no such process".
+        Err(zbus::Error::MethodError(..)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 impl Data {
+    pub fn set_detail(&mut self, pid: u32, detail: Option<Detail>) {
+        self.detail = detail;
+        self.detail_pid = Some(pid);
+    }
+
     pub fn last_seq(&self) -> Option<u64> {
         self.summary.as_ref().map(|s| s.seq)
     }
@@ -215,8 +352,11 @@ impl Data {
             self.net_up.push(s.net_up.unwrap_or(0.0));
         }
         self.threads = u.threads;
-        if let Some(top) = u.top {
-            self.top = top;
+        if let Some(processes) = u.processes {
+            self.processes = processes;
+        }
+        if let Some((pid, detail)) = u.detail {
+            self.set_detail(pid, detail);
         }
         self.status = Status::Running;
         self.summary = Some(u.summary);
@@ -236,7 +376,8 @@ mod tests {
             },
             history: history.map(|h| [h.clone(), h.clone(), h.clone(), h]),
             threads: vec![cpu],
-            top: None,
+            processes: None,
+            detail: None,
         }
     }
 

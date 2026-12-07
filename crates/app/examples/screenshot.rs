@@ -1,26 +1,36 @@
 //! Render the window off screen to a PNG, without opening anything on the desktop.
 //!
-//!     cargo run -p kounter --features test-support --example screenshot -- [--live] <out.png>
+//!     cargo run -p kounter --features test-support --example screenshot -- \
+//!         [--live] [--processes] <out.png>
 //!
 //! By default it draws made-up readings, so the picture is the same every time. `--live`
-//! asks the running collector instead.
+//! asks the running collector instead. `--processes` shows the Processes screen, with the
+//! busiest process (or firefox, in the made-up readings) selected and expanded.
 
 use gpui::{AppContext as _, HeadlessAppContext, px, size};
-use kounter::client::{self, Data, Series, Status, Summary, Want};
+use kounter::client::{self, Data, Detail, Processes, Series, Status, Summary, Want};
+use kounter::ui::Page;
 use kounter_proto::{KounterProxy, ProcessInfo};
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut live = false;
+    let mut processes = false;
     let mut out = None;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--live" => live = true,
+            "--processes" => processes = true,
             path => out = Some(path.to_owned()),
         }
     }
-    let out = out.ok_or("usage: screenshot [--live] <out.png>")?;
-    let data = if live { live_data()? } else { sample_data() };
+    let out = out.ok_or("usage: screenshot [--live] [--processes] <out.png>")?;
+    let data = if live {
+        live_data(processes)?
+    } else {
+        sample_data()
+    };
+    let select = if processes { data.detail_pid } else { None };
 
     let mut cx = HeadlessAppContext::with_platform(
         gpui_platform::current_platform(true).text_system(),
@@ -29,7 +39,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     cx.update(kounter::init);
     let window = cx.open_window(size(px(1280.), px(960.)), |window, cx| {
-        let view = cx.new(|cx| kounter::ui::Kounter::with_data(data, window, cx));
+        let view = cx.new(|cx| {
+            let mut view = kounter::ui::Kounter::with_data(data, window, cx);
+            if processes {
+                view.go(Page::Processes, window, cx);
+                if let Some(pid) = select {
+                    view.select(pid, true, cx);
+                }
+            }
+            view
+        });
         kounter::root(view, window, cx)
     })?;
     cx.simulate_window_scale_factor_change(window.into(), 2.0);
@@ -40,12 +59,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn live_data() -> zbus::Result<Data> {
+fn live_data(all: bool) -> zbus::Result<Data> {
     zbus::block_on(async {
         let conn = zbus::Connection::session().await?;
         let proxy = KounterProxy::new(&conn).await?;
         let want = Want {
-            processes: 7,
+            processes: if all {
+                Processes::All
+            } else {
+                Processes::Top(7)
+            },
             ..Want::default()
         };
         // Ask twice: the first request for processes only starts the collector's scans.
@@ -58,7 +81,15 @@ fn live_data() -> zbus::Result<Data> {
             last_seq: data.last_seq(),
             ..want
         };
-        data.apply(client::fetch(proxy, want).await?);
+        data.apply(client::fetch(proxy.clone(), want).await?);
+        if all && let Some(pid) = data.processes.first().map(|p| p.pid) {
+            // Two readings, a tick apart, so the CPU graph has something in it.
+            client::detail(&proxy, pid).await?;
+            futures_util::StreamExt::next(&mut ticks).await;
+            futures_util::StreamExt::next(&mut ticks).await;
+            let detail = client::detail(&proxy, pid).await?;
+            data.set_detail(pid, detail);
+        }
         Ok(data)
     })
 }
@@ -78,9 +109,9 @@ fn sample_data() -> Data {
         64., 12., 48., 7., 31., 3., 82., 22., 9., 15., 5., 41., 27., 2., 58., 11., 6., 19., 36.,
         4., 72., 8., 14., 25.,
     ];
-    let proc = |name: &str, pid, cpu, memory: u64, disk: f64| ProcessInfo {
+    let proc = |name: &str, pid, ppid, cpu, memory: u64, disk: f64, threads| ProcessInfo {
         pid,
-        ppid: 1,
+        ppid,
         uid: 1000,
         name: name.to_owned(),
         state: b'S',
@@ -88,7 +119,8 @@ fn sample_data() -> Data {
         memory,
         gpu: -1.0,
         disk,
-        threads: 12,
+        threads,
+        app: String::new(),
     };
     const MIB: u64 = 1 << 20;
     Data {
@@ -110,6 +142,7 @@ fn sample_data() -> Data {
             net_down: Some(12_400_000.0),
             net_up: Some(800_000.0),
             processes: Some(412),
+            threads: Some(3948),
             collector_cpu: 0.3,
             collector_rss: 9 * MIB,
             history_seconds: 3600,
@@ -119,14 +152,62 @@ fn sample_data() -> Data {
         net_down: wave(3600, 9_000_000.0, 5_000_000.0, 7.0),
         net_up: wave(3600, 700_000.0, 300_000.0, 11.0),
         threads: threads.to_vec(),
-        top: vec![
-            proc("engine-editor", 48211, 18.4, 3174 * MIB, 2_100_000.0),
-            proc("rustc", 51907, 12.9, 1434 * MIB, 6_800_000.0),
-            proc("firefox", 3120, 6.2, 2765 * MIB, 200_000.0),
-            proc("plasmashell", 1844, 2.1, 412 * MIB, -1.0),
-            proc("kwin_wayland", 1702, 1.8, 268 * MIB, -1.0),
-            proc("zed", 22018, 1.4, 640 * MIB, 100_000.0),
-            proc("kounter-collector", 1655, 0.3, 9 * MIB, 0.0),
+        processes: vec![
+            proc(
+                "engine-editor",
+                48211,
+                1500,
+                18.4,
+                3174 * MIB,
+                2_100_000.0,
+                64,
+            ),
+            proc("rustc", 51907, 1500, 12.9, 1434 * MIB, 6_800_000.0, 18),
+            proc("firefox", 3120, 1500, 6.2, 2765 * MIB, 200_000.0, 112),
+            proc("Web Content", 3388, 3120, 3.1, 612 * MIB, 0.0, 28),
+            proc("plasmashell", 1844, 1500, 2.1, 412 * MIB, -1.0, 31),
+            proc("kwin_wayland", 1702, 1500, 1.8, 268 * MIB, -1.0, 14),
+            proc("zed", 22018, 1500, 1.4, 640 * MIB, 100_000.0, 41),
+            proc("Web Content", 3402, 3120, 1.2, 388 * MIB, 0.0, 26),
+            proc("GPU Process", 3201, 3120, 0.9, 204 * MIB, 0.0, 19),
+            proc("zed-editor", 22030, 22018, 0.7, 120 * MIB, 0.0, 9),
+            proc("pipewire", 1611, 1500, 0.6, 38 * MIB, -1.0, 4),
+            proc("Web Content", 3460, 3120, 0.4, 141 * MIB, 0.0, 22),
+            proc("kounter-collector", 1655, 1500, 0.3, 9 * MIB, 0.0, 3),
+            proc(
+                "plasma-browser-integration",
+                1850,
+                1844,
+                0.2,
+                30 * MIB,
+                0.0,
+                6,
+            ),
+            proc("baloo_file", 1903, 1500, 0.1, 52 * MIB, 400_000.0, 2),
+            proc("systemd", 1500, 1, 0.0, 12 * MIB, 0.0, 1),
+            proc("systemd", 1, 0, 0.0, 14 * MIB, -1.0, 1),
         ],
+        detail: Some(Detail {
+            pid: 3120,
+            ppid: 1500,
+            parent_name: Some("systemd".to_owned()),
+            uid: 1000,
+            user: "kaf".to_owned(),
+            name: "firefox".to_owned(),
+            cmdline: "/usr/lib64/firefox/firefox --name firefox".to_owned(),
+            app: "org.mozilla.firefox".to_owned(),
+            state: b'S',
+            nice: 0,
+            threads: 112,
+            tids: vec![3120],
+            start_time: Some(1_796_550_840),
+            cpu: 6.2,
+            cpu_history: wave(60, 5.0, 2.5, 5.0).last(60),
+            memory: 2765 * MIB,
+            pss: Some(2900 * MIB),
+            read: Some(200_000.0),
+            write: Some(41_000.0),
+        }),
+        detail_pid: Some(3120),
     }
 }

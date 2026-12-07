@@ -12,7 +12,8 @@ fn open(cx: &mut TestAppContext) -> (gpui::Entity<Kounter>, &mut VisualTestConte
     (view, cx)
 }
 
-fn click(cx: &mut VisualTestContext, selector: &'static str) {
+fn click(cx: &mut VisualTestContext, selector: &str) {
+    let selector: &'static str = selector.to_owned().leak();
     let bounds = cx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("nothing drawn for {selector:?}"));
@@ -52,4 +53,163 @@ fn sidebar_and_range_respond_to_clicks(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Memory);
     click(cx, "nav Overview");
     assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Overview);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Processes screen
+
+use kounter::client::Detail;
+use kounter::ui::processes_pane::Pane;
+use kounter_proto::ProcessInfo;
+
+fn process(pid: u32, ppid: u32, name: &str, cpu: f64) -> ProcessInfo {
+    ProcessInfo {
+        pid,
+        ppid,
+        // SAFETY: getuid has no preconditions.
+        uid: unsafe { libc::getuid() },
+        name: name.to_owned(),
+        state: b'S',
+        cpu,
+        memory: 1 << 20,
+        gpu: -1.0,
+        disk: 0.0,
+        threads: 1,
+        app: String::new(),
+    }
+}
+
+fn detail(p: &ProcessInfo) -> Detail {
+    Detail {
+        pid: p.pid,
+        ppid: p.ppid,
+        uid: p.uid,
+        name: p.name.clone(),
+        state: b'S',
+        tids: vec![p.pid],
+        start_time: Some(1),
+        ..Detail::default()
+    }
+}
+
+fn open_processes(
+    cx: &mut TestAppContext,
+    list: Vec<ProcessInfo>,
+) -> (gpui::Entity<Kounter>, &mut VisualTestContext) {
+    let (view, cx) = open(cx);
+    click(cx, "nav Processes");
+    view.update(cx, |v, cx| v.show(list, None, cx));
+    cx.run_until_parked();
+    (view, cx)
+}
+
+#[gpui::test]
+fn tree_expands_and_views_switch(cx: &mut TestAppContext) {
+    let list = vec![
+        process(10, 1, "editor", 5.0),
+        process(11, 10, "helper", 4.0),
+        process(20, 1, "shell", 2.0),
+    ];
+    let (view, cx) = open_processes(cx, list);
+    let rows = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).process_rows(cx));
+    assert_eq!(rows(cx), vec![10, 20]);
+
+    click(cx, "toggle 10");
+    assert_eq!(rows(cx), vec![10, 11, 20]);
+
+    click(cx, "chip Flat");
+    assert_eq!(rows(cx), vec![10, 11, 20]);
+    click(cx, "chip Apps only");
+    assert!(rows(cx).is_empty());
+    click(cx, "chip Tree");
+    click(cx, "toggle 10");
+    assert_eq!(rows(cx), vec![10, 20]);
+
+    click(cx, "back");
+    assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Overview);
+}
+
+#[gpui::test]
+fn rows_hold_still_under_the_pointer(cx: &mut TestAppContext) {
+    let (view, cx) = open_processes(cx, vec![process(10, 1, "a", 5.0), process(20, 1, "b", 2.0)]);
+    click(cx, "process 20");
+    assert_eq!(cx.read(|cx| view.read(cx).selected_process(cx)), Some(20));
+
+    // The pointer is over the table (the click left it there): b overtakes a, but the rows
+    // stay put until the pointer leaves.
+    view.update(cx, |v, cx| {
+        v.show(
+            vec![process(10, 1, "a", 1.0), process(20, 1, "b", 9.0)],
+            None,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let rows = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).process_rows(cx));
+    assert_eq!(rows(cx), vec![10, 20]);
+
+    cx.simulate_mouse_move(
+        gpui::point(gpui::px(5.), gpui::px(5.)),
+        None,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(rows(cx), vec![20, 10]);
+    assert_eq!(cx.read(|cx| view.read(cx).selected_process(cx)), Some(20));
+}
+
+#[gpui::test]
+fn end_process_asks_first_then_sends_sigterm(cx: &mut TestAppContext) {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let me = process(child.id(), 1, "sleep", 0.0);
+    let (view, cx) = open_processes(cx, vec![me.clone()]);
+    view.update(cx, |v, cx| {
+        v.select(me.pid, false, cx);
+        v.show(vec![me.clone()], Some(detail(&me)), cx);
+    });
+    cx.run_until_parked();
+
+    click(cx, "button end");
+    assert_eq!(cx.read(|cx| view.read(cx).pane()), Pane::ConfirmEnd);
+    click(cx, "button cancel");
+    assert_eq!(cx.read(|cx| view.read(cx).pane()), Pane::Buttons);
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "cancel must not end it"
+    );
+
+    click(cx, "button end");
+    click(cx, "button confirm");
+    let status = child.wait().unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGTERM)
+    );
+}
+
+#[gpui::test]
+fn delete_and_enter_end_the_selected_process(cx: &mut TestAppContext) {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let me = process(child.id(), 1, "sleep", 0.0);
+    let (view, cx) = open_processes(cx, vec![me.clone()]);
+    click(cx, &format!("process {}", me.pid));
+    view.update(cx, |v, cx| v.show(vec![me.clone()], Some(detail(&me)), cx));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("delete");
+    assert_eq!(cx.read(|cx| view.read(cx).pane()), Pane::ConfirmEnd);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(cx.read(|cx| view.read(cx).pane()), Pane::Buttons);
+    cx.simulate_keystrokes("delete enter");
+    let status = child.wait().unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGTERM)
+    );
 }

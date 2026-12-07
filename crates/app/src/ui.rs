@@ -1,6 +1,8 @@
 //! The window: title bar, sidebar and the page it selects.
 
-use crate::client::{self, Data, Status, Summary, Want};
+mod processes;
+
+use crate::client::{self, Data, Processes, Status, Summary, Want};
 use crate::format;
 use crate::graph::Graph;
 use crate::theme::*;
@@ -14,7 +16,14 @@ use gpui::{
     Styled, Subscription, Task, WeakEntity, Window, canvas, div, point, px, relative,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::table::{TableDelegate as _, TableEvent, TableState};
 use gpui_component::{Icon, IconName, Sizable as _, TitleBar};
+use processes::{Pane, ProcessTable, ProcessesState, reselect};
+
+/// The details pane's states, for tests.
+pub mod processes_pane {
+    pub use super::processes::Pane;
+}
 use kounter_proto::KounterProxy;
 use std::time::Duration;
 
@@ -100,6 +109,12 @@ pub struct Kounter {
     /// False while the compositor isn't showing the window: no fetching then.
     visible: bool,
     hostname: SharedString,
+    uid: u32,
+    table: Entity<TableState<ProcessTable>>,
+    processes: ProcessesState,
+    /// Set once the feed reaches the collector, for requests between ticks.
+    proxy: Option<KounterProxy<'static>>,
+    _detail: Option<Task<()>>,
     _feed: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -123,7 +138,25 @@ impl Kounter {
     /// A view showing fixed `data`, for screenshots and tests.
     pub fn with_data(data: Data, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter processes…"));
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let table = cx.new(|cx| {
+            TableState::new(ProcessTable::new(uid), window, cx)
+                .col_movable(false)
+                .sortable(true)
+        });
         let subscriptions = vec![
+            cx.subscribe(&table, |this, table, event: &TableEvent, cx| {
+                if let TableEvent::SelectRow(ix) = event {
+                    let pid = table.read(cx).delegate().pid_at(*ix);
+                    if pid.is_some() && pid != table.read(cx).delegate().selected {
+                        table.update(cx, |t, _| t.delegate_mut().selected = pid);
+                        this.processes.pane = Pane::Buttons;
+                        this.refresh_detail(cx);
+                        cx.notify();
+                    }
+                }
+            }),
             cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -144,6 +177,11 @@ impl Kounter {
             focus,
             visible: true,
             hostname: hostname().into(),
+            uid,
+            table,
+            processes: ProcessesState::new(),
+            proxy: None,
+            _detail: None,
             _feed: None,
             _subscriptions: subscriptions,
         }
@@ -169,20 +207,127 @@ impl Kounter {
         if !self.visible {
             return None;
         }
+        let (processes, detail) = match self.page {
+            Page::Overview => (Processes::Top(TOP_ROWS), None),
+            Page::Processes => (Processes::All, self.table.read(cx).delegate().selected),
+            _ => (Processes::None, None),
+        };
         Some(Want {
             last_seq: self.data.last_seq(),
-            processes: if self.page == Page::Overview {
-                TOP_ROWS
-            } else {
-                0
-            },
+            processes,
             filter: self.filter.read(cx).value().to_string(),
+            detail,
         })
+    }
+
+    /// Show `page`.
+    pub fn go(&mut self, page: Page, _: &mut Window, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            self.processes.pane = Pane::Buttons;
+            self.show_processes(cx);
+            cx.notify();
+        }
+    }
+
+    /// Take a tick's data.
+    fn apply(&mut self, update: client::Update, cx: &mut Context<Self>) {
+        self.data.apply(update);
+        self.show_processes(cx);
+        cx.notify();
+    }
+
+    /// Hand the latest list to the process table.
+    fn show_processes(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Processes || self.data.status != Status::Running {
+            return;
+        }
+        let list = self.data.processes.clone();
+        // A filter shows every match, wherever it sits in the tree.
+        let filtering = !self.filter.read(cx).value().is_empty();
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().opts.expand_all = filtering;
+            t.delegate_mut().set_processes(list);
+            reselect(t, cx);
+            cx.notify();
+        });
+    }
+
+    /// Fetch the selected process's details now rather than at the next tick.
+    fn refresh_detail(&mut self, cx: &mut Context<Self>) {
+        let (Some(proxy), Some(pid)) =
+            (self.proxy.clone(), self.table.read(cx).delegate().selected)
+        else {
+            return;
+        };
+        self._detail = Some(cx.spawn(async move |this, cx| {
+            let fetch = cx
+                .background_executor()
+                .spawn(async move { client::detail(&proxy, pid).await });
+            if let Ok(detail) = fetch.await {
+                let _ = this.update(cx, |t, cx| {
+                    if t.table.read(cx).delegate().selected == Some(pid) {
+                        t.data.set_detail(pid, detail);
+                        cx.notify();
+                    }
+                });
+            }
+        }));
+    }
+
+    /// Select a process in the table, and show its children if `expand`.
+    pub fn select(&mut self, pid: u32, expand: bool, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            let table = t.delegate_mut();
+            if expand {
+                table.opts.expanded.insert(pid);
+            }
+            table.selected = Some(pid);
+            table.relayout();
+            reselect(t, cx);
+        });
+        cx.notify();
+    }
+
+    /// Replace the process list and the selected process's details, as a tick would. For
+    /// screenshots and tests, which have no collector.
+    pub fn show(
+        &mut self,
+        processes: Vec<kounter_proto::ProcessInfo>,
+        detail: Option<client::Detail>,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.status = Status::Running;
+        self.data.processes = processes;
+        if let Some(d) = detail {
+            let pid = d.pid;
+            self.data.set_detail(pid, Some(d));
+        }
+        self.show_processes(cx);
+        cx.notify();
+    }
+
+    /// The PIDs in the process table, top to bottom.
+    pub fn process_rows(&self, cx: &App) -> Vec<u32> {
+        let t = self.table.read(cx).delegate();
+        (0..t.rows_count(cx)).filter_map(|i| t.pid_at(i)).collect()
+    }
+
+    pub fn selected_process(&self, cx: &App) -> Option<u32> {
+        self.table.read(cx).delegate().selected
+    }
+
+    pub fn pane(&self) -> Pane {
+        self.processes.pane
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // `/` jumps to the filter, unless the filter already has the keyboard.
-        if event.keystroke.key == "/" && !self.filter_focused(window, cx) {
+        let key = event.keystroke.key.as_str();
+        if self.filter_focused(window, cx) {
+            return;
+        }
+        if key == "/" {
             self.filter.update(cx, |f, cx| f.focus(window, cx));
             cx.stop_propagation();
         }
@@ -218,6 +363,10 @@ async fn feed(this: &WeakEntity<Kounter>, cx: &mut AsyncApp) -> zbus::Result<()>
     let conn = zbus::Connection::session().await?;
     let proxy = KounterProxy::new(&conn).await?;
     let mut ticks = proxy.receive_tick().await?;
+    let stored = proxy.clone();
+    if this.update(cx, |t, _| t.proxy = Some(stored)).is_err() {
+        return Ok(());
+    }
     loop {
         let Ok(want) = this.update(cx, |t, cx| t.want(cx)) else {
             return Ok(());
@@ -231,8 +380,7 @@ async fn feed(this: &WeakEntity<Kounter>, cx: &mut AsyncApp) -> zbus::Result<()>
                 if t.data.summary.is_none() {
                     crate::report("first data");
                 }
-                t.data.apply(update);
-                cx.notify();
+                t.apply(update, cx);
             });
             if applied.is_err() {
                 return Ok(());
@@ -382,30 +530,36 @@ impl Kounter {
                     .rounded(px(4.))
                     .child("/"),
             );
-        let _ = cx;
+        let heading = if self.page == Page::Processes {
+            self.processes_heading(cx).into_any_element()
+        } else {
+            self.brand(&tick).into_any_element()
+        };
         TitleBar::new()
             .h(px(54.))
             .pl(px(16.))
+            .child(heading)
+            .child(filter)
+    }
+
+    fn brand(&self, tick: &str) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(logo())
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(logo())
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Kounter"),
-                    )
-                    .child(
-                        mono()
-                            .text_size(px(12.))
-                            .text_color(hsla(MUTED))
-                            .child(format!("{}{tick}", self.hostname)),
-                    ),
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Kounter"),
             )
-            .child(filter)
+            .child(
+                mono()
+                    .text_size(px(12.))
+                    .text_color(hsla(MUTED))
+                    .child(format!("{}{tick}", self.hostname)),
+            )
     }
 
     fn nav_value(&self, page: Page) -> String {
@@ -446,10 +600,7 @@ impl Kounter {
                         d.text_color(hsla(TEXT_2)).hover(|s| s.bg(hsla(SURFACE)))
                     }
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.page = page;
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |this, _, window, cx| this.go(page, window, cx)))
                 .child(page.label())
                 .child(
                     mono()
@@ -782,9 +933,10 @@ impl Kounter {
                     .enumerate()
                     .map(|(i, h)| cell(i).child(h)),
             );
+        let top = &self.data.processes[..self.data.processes.len().min(TOP_ROWS as usize)];
         let rows =
-            self.data.top.iter().enumerate().map(|(i, p)| {
-                let last = i + 1 == self.data.top.len();
+            top.iter().enumerate().map(|(i, p)| {
+                let last = i + 1 == top.len();
                 row()
                     .when(!last, |r| r.border_b_1().border_color(hsla(LINE_SOFT)))
                     .text_size(px(13.))
@@ -839,16 +991,15 @@ impl Kounter {
                             .text_color(hsla(LINK))
                             .cursor_pointer()
                             .hover(|s| s.text_color(gpui::rgb(0xCDEEFF)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Processes;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.go(Page::Processes, window, cx)
                             }))
                             .child(count),
                     ),
             )
             .child(header)
             .children(rows)
-            .when(self.data.top.is_empty(), |d| {
+            .when(top.is_empty(), |d| {
                 d.child(div().px(px(16.)).py(px(14.)).child(label(
                     if self.data.summary.is_some() {
                         "No matching processes"
@@ -1012,7 +1163,26 @@ impl Render for Kounter {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page: AnyElement = match self.page {
             Page::Overview => self.overview(cx).into_any_element(),
+            Page::Processes => self.processes_page(cx).into_any_element(),
             other => placeholder(other).into_any_element(),
+        };
+        // The Processes screen takes the whole window, as mocked; its back arrow leads out.
+        let body = if self.page == Page::Processes {
+            div().flex_1().min_h_0().child(page)
+        } else {
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(self.sidebar(cx))
+                .child(
+                    div()
+                        .id("page")
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .child(page),
+                )
         };
         div()
             .size_full()
@@ -1024,21 +1194,22 @@ impl Render for Kounter {
             .text_size(px(14.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
+            // Escape reaches the table as its Cancel action; take it first while asking.
+            .capture_action(cx.listener(|this, _: &gpui_base::actions::Cancel, _, cx| {
+                if this.page == Page::Processes && this.processes_key("escape", cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            // Before the table, so it can't take these keys for itself.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.page == Page::Processes
+                    && !this.filter_focused(window, cx)
+                    && this.processes_key(event.keystroke.key.as_str(), cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .child(self.title_bar(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.sidebar(cx))
-                    .child(
-                        div()
-                            .id("page")
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_y_scroll()
-                            .child(page),
-                    ),
-            )
+            .child(body)
     }
 }

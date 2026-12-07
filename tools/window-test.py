@@ -9,9 +9,11 @@ RemoteDesktop portal. The first run shows KDE's "remote control" prompt; approvi
 restore token in target/window-test/, and later runs reuse it without a prompt (revoke it in
 System Settings > Application Permissions).
 
-Usage: tools/window-test.py   (after `cargo build --release`; needs python3-dbus and gi)
+Usage: tools/window-test.py [--measure]   (after `cargo build --release`; needs python3-dbus
+and gi). `--measure` also records the app's and the collector's CPU use over 30 s on the
+Processes screen.
 """
-import json, os, subprocess, tempfile
+import json, os, random, shutil, signal, subprocess, sys, tempfile
 import dbus, dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
@@ -177,7 +179,12 @@ def drag(dx, dy, steps=20):
     pump(200)
 
 
-KEYCODES = {"f": 33, "i": 23, "r": 19, "e": 18, "backspace": 14}
+KEYCODES = {
+    **dict(zip("qwertyuiop", range(16, 26))),
+    **dict(zip("asdfghjkl", range(30, 39))),
+    **dict(zip("zxcvbnm", range(44, 51))),
+    "-": 12, "backspace": 14, "enter": 28, "delete": 111,
+}
 
 
 def key(k):
@@ -232,7 +239,67 @@ def press_button(name):
     pump(700)
 
 
-def tests(app):
+def cpu_seconds(pid):
+    with open(f"/proc/{pid}/stat") as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def processes_tests(app, coll):
+    f = window()["f"]
+    move_to(f["x"] + 58, f["y"] + 135)  # "Processes" in the sidebar
+    click()
+    pump(1500)
+    # A process of our own to find and end: a copy of sleep with a name nothing else has.
+    # Random, so no other command line (a shell that once mentioned it) matches the filter.
+    token = "".join(random.choice("qwertyuiopasdfghjklzxcvbnm") for _ in range(10))
+    sleeper = os.path.join(WORK, token)
+    shutil.copy("/usr/bin/sleep", sleeper)
+    child = subprocess.Popen([sleeper, "600"])
+    try:
+        move_to(f["x"] + f["width"] - 250, f["y"] + TITLE_Y)
+        click()
+        for k in token:
+            key(k)
+        pump(2500)  # the next tick brings the filtered list
+        move_to(f["x"] + 200, f["y"] + 166)  # the first row
+        click()
+        pump(800)
+        print(f"      selected: {screenshot('processes.png')}")
+        key("delete")
+        pump(300)
+        key("enter")
+        try:
+            child.wait(3)
+            check("Delete then Enter ends the selected process",
+                  child.returncode == -signal.SIGTERM, f"exit {child.returncode}")
+        except subprocess.TimeoutExpired:
+            check("Delete then Enter ends the selected process", False, "still running after 3 s")
+        move_to(f["x"] + f["width"] - 250, f["y"] + TITLE_Y)
+        click()
+        for _ in token:
+            key("backspace")
+        pump(1500)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        os.unlink(sleeper)
+    if "--measure" in sys.argv:
+        # Off the table, so its rows keep updating.
+        move_to(f["x"] + 600, f["y"] + TITLE_Y)
+        pump(2000)
+        a0, c0 = cpu_seconds(app.pid), cpu_seconds(coll.pid)
+        pump(30_000)
+        a1, c1 = cpu_seconds(app.pid), cpu_seconds(coll.pid)
+        print(f"      Processes screen, 30 s: app {100 * (a1 - a0) / 30:.2f}% of a core, "
+              f"collector {100 * (c1 - c0) / 30:.2f}%")
+    move_to(f["x"] + 42, f["y"] + TITLE_Y)  # the back arrow
+    click()
+    pump(500)
+
+
+def tests(app, coll):
     f = window()["f"]
     check("opens at 1280×960", (f["width"], f["height"]) == (1280, 960), f"{f['width']}×{f['height']}")
 
@@ -303,6 +370,8 @@ def tests(app):
     back = collector_calls(3)
     check("asks again once restored", len(back) >= 4, f"{len(back)} calls in 3 s")
 
+    processes_tests(app, coll)
+
     press_button("close")
     try:
         app.wait(5)
@@ -329,7 +398,7 @@ def main():
         pump(1000)
         portal_start()
         home = cursor()
-        tests(app)
+        tests(app, coll)
     finally:
         if home:
             move_to(*home)

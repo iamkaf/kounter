@@ -141,3 +141,26 @@ milliseconds after the first frame, so the second frame already has real graphs.
   again within a tick of being restored.
 - One view re-renders per tick. At 1 Hz everything on the Overview changes every tick, so
   splitting it into entities would not save work yet.
+
+## M2: Processes screen (2026-12-06)
+
+Measured on the development machine (Ryzen 9 7900X, RTX 4070 Ti SUPER, KWin 6.8.2) with
+`tools/window-test.py --measure`: release builds, the Processes screen open in a 1120×860
+window, the pointer off the table so rows update, 30 s.
+
+| What | Budget | Measured |
+|---|---|---|
+| App on the Processes screen (about 720 processes, all fetched every tick, plus the selected process's details) | under 1% of a core | 0.57% |
+| Collector while the app shows the Processes screen | under 0.5% at ~500 processes | 0.60% at ~720 processes (about 0.42% scaled to 500) |
+
+- The app asks for every process each tick (`Processes("cpu", filter, 0)`) and sorts, lays out
+  the tree and filters on its own side; the collector filters by name and command line. At
+  this size the D-Bus round trip doesn't show in the app's CPU use, so the binary socket
+  BRIEF.md mentions isn't needed.
+- `ProcessDetail` reads `smaps_rollup` and lists `/proc/[pid]/task` for the one process asked
+  about, once a tick. The 60 s CPU history is kept only for processes asked about in the last
+  10 s, and dropped when they exit.
+- A process's app comes from its cgroup (`app-<id>-<random>.scope` or `app-<id>@….service`),
+  read when the collector first sees the process and again on every scan for its first five
+  seconds, since a launcher moves a new app into its scope just after starting it.
+- Mission Center comparison with `pidstat` is still to do: neither is installed here.

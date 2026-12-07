@@ -3550,6 +3550,7 @@ name = "kounter"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",
