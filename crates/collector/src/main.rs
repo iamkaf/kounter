@@ -1,3 +1,4 @@
+use kounter_collector::config;
 use kounter_collector::sampler::{Collector, MAX_TICK, MIN_TICK};
 use kounter_collector::service::Service;
 use kounter_proto::{BUS_NAME, OBJECT_PATH, sort, summary};
@@ -78,7 +79,7 @@ fn main() -> ExitCode {
     };
     raise_fd_limit();
     let tick = args.tick.unwrap_or_else(|| {
-        kounter_collector::config::load_tick()
+        config::load_tick()
             .map_or(Duration::from_secs(1), |ms| {
                 Duration::from_millis(u64::from(ms))
             })
@@ -104,6 +105,8 @@ fn main() -> ExitCode {
 
 fn serve(tick: Duration) -> zbus::Result<()> {
     let collector = Arc::new(Mutex::new(Collector::new(tick)));
+    let mut saved_peak = config::load_net_peak();
+    lock(&collector).set_net_peak(saved_peak);
     // Take a first sample before claiming the name, so no client ever sees an empty summary.
     lock(&collector).sample();
 
@@ -133,18 +136,29 @@ fn serve(tick: Duration) -> zbus::Result<()> {
         if next < Instant::now() {
             next = Instant::now() + tick;
         }
-        let seq = {
+        let (seq, peak) = {
             let mut c = lock(&collector);
             c.sample();
             // SetTick() may have changed it.
             tick = c.tick();
-            c.seq()
+            (c.seq(), c.net_peak())
         };
+        // A download climbs to its top speed over several ticks: write only when the peak
+        // has risen by a tenth since it was last written, so that is a handful of writes.
+        if peak.0 > saved_peak.0 * 1.1 || peak.1 > saved_peak.1 * 1.1 {
+            match config::save_net_peak(peak) {
+                Ok(()) => saved_peak = peak,
+                Err(e) => eprintln!("kounter-collector: could not save the network peak: {e}"),
+            }
+        }
         match zbus::block_on(Service::tick(iface.signal_emitter(), seq)) {
             Ok(()) => {}
             // The socket is gone: the session is ending, and there is no one left to serve.
             Err(zbus::Error::InputOutput(e)) => {
                 eprintln!("kounter-collector: the session bus went away ({e}); exiting");
+                if peak != saved_peak {
+                    let _ = config::save_net_peak(peak);
+                }
                 return Ok(());
             }
             Err(e) => eprintln!("kounter-collector: emitting Tick failed: {e}"),

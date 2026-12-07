@@ -21,6 +21,10 @@ pub const MAX_TICK: Duration = Duration::from_secs(5);
 /// widgets never need it.
 pub const PROCESS_DEMAND: Duration = Duration::from_secs(10);
 
+/// What a full network bar means before the collector has seen anything faster: low, so a
+/// slow line still fills it, and the first big download raises it.
+pub const NET_PEAK_FLOOR: f64 = 1e6;
+
 /// The longest name the kernel keeps in `comm`; longer names are cut to this.
 const COMM_MAX: usize = 15;
 
@@ -125,6 +129,9 @@ pub struct Collector {
     /// Bytes per second over the last tick, physical interfaces only.
     net_down: f64,
     net_up: f64,
+    /// The fastest `net_down` and `net_up` seen on this machine, kept across restarts by
+    /// whoever calls [`Collector::set_net_peak`].
+    net_peak: (f64, f64),
 
     /// `None` without a GPU we can read.
     gpu: Option<Box<dyn Gpu>>,
@@ -214,6 +221,7 @@ impl Collector {
             net_ifs: Vec::new(),
             net_down: 0.0,
             net_up: 0.0,
+            net_peak: (NET_PEAK_FLOOR, NET_PEAK_FLOOR),
             gpu: gpu::open(),
             gpu_now: Reading::default(),
             gpu_procs: HashMap::new(),
@@ -276,6 +284,18 @@ impl Collector {
             w.cpu.resize(watch);
         }
         tick
+    }
+
+    /// The fastest download and upload seen, bytes per second.
+    pub fn net_peak(&self) -> (f64, f64) {
+        self.net_peak
+    }
+
+    /// Start from peaks seen before (by an earlier run); they only ever rise from here.
+    pub fn set_net_peak(&mut self, (down, up): (f64, f64)) {
+        let valid = |v: f64| if v.is_finite() { v } else { 0.0 };
+        self.net_peak.0 = self.net_peak.0.max(valid(down));
+        self.net_peak.1 = self.net_peak.1.max(valid(up));
     }
 
     pub fn seq(&self) -> u64 {
@@ -395,6 +415,8 @@ impl Collector {
         if let Some(dt) = dt.filter(|dt| !dt.is_zero()) {
             self.net_down = rx_delta as f64 / dt.as_secs_f64();
             self.net_up = tx_delta as f64 / dt.as_secs_f64();
+            self.net_peak.0 = self.net_peak.0.max(self.net_down);
+            self.net_peak.1 = self.net_peak.1.max(self.net_up);
         }
     }
 
@@ -700,6 +722,8 @@ impl Collector {
         if self.net_dev.is_some() {
             put(summary::NET_DOWN, self.net_down.into());
             put(summary::NET_UP, self.net_up.into());
+            put(summary::NET_PEAK_DOWN, self.net_peak.0.into());
+            put(summary::NET_PEAK_UP, self.net_peak.1.into());
         }
         if let Some(gpu) = &self.gpu {
             let r = &self.gpu_now;
@@ -1128,6 +1152,18 @@ mod tests {
     }
 
     /// Runs against the live `/proc` of whatever machine runs the tests.
+    #[test]
+    fn net_peak_starts_low_and_only_rises() {
+        let mut c = Collector::new(MIN_TICK);
+        assert_eq!(c.net_peak(), (NET_PEAK_FLOOR, NET_PEAK_FLOOR));
+        c.set_net_peak((52e6, f64::NAN));
+        assert_eq!(c.net_peak(), (52e6, NET_PEAK_FLOOR));
+        c.set_net_peak((0.0, 0.0));
+        assert_eq!(c.net_peak(), (52e6, NET_PEAK_FLOOR));
+        c.sample();
+        assert!(c.summary().contains_key(summary::NET_PEAK_DOWN));
+    }
+
     #[test]
     fn samples_this_machine() {
         let mut c = Collector::new(MIN_TICK);

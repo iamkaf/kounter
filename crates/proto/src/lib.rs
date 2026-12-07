@@ -72,6 +72,11 @@ pub mod summary {
     pub const NET_DOWN: &str = "net_down";
     /// `d`: bytes per second sent; see [`NET_DOWN`].
     pub const NET_UP: &str = "net_up";
+    /// `d`: the fastest [`NET_DOWN`] seen on this machine, bytes per second: what a full
+    /// network bar means. At least 1 MB/s, and remembered across restarts.
+    pub const NET_PEAK_DOWN: &str = "net_peak_down";
+    /// `d`: the fastest [`NET_UP`] seen; see [`NET_PEAK_DOWN`].
+    pub const NET_PEAK_UP: &str = "net_peak_up";
     /// `d`: GPU load (3D or compute), percent. The `gpu_*` keys are present only when the
     /// collector found a GPU it can read (NVIDIA, through NVML, for now).
     pub const GPU: &str = "gpu";
