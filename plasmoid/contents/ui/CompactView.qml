@@ -1,13 +1,14 @@
 pragma ComponentBehavior: Bound
 
-// The widget on the panel, made to be read from across the room. On a horizontal panel it
-// fills the panel's height with one shape per metric:
+// The widget on the panel, made to be read from across the room: on a horizontal panel it is
+// all bars the panel's height, solid blocks of color that read where lines and small numbers
+// don't.
 //   CPU: a bar per thread, filled to its load
-//   memory: a ring with the percentage inside, and swap as a thin inner ring
-//   GPU: a ring with the percentage inside
-//   network: download rising above a midline, upload hanging below it
+//   memory: a thick bar for RAM, and a narrow one for swap when there is swap
+//   GPU: a thick bar for load, and a lighter one for video memory
+//   network: a thick bar for download and a lighter one for upload, on a log scale
 // Everything is drawn in the metric's own color, and turns red only past a threshold (see
-// MetricInfo.alarm). Under 24 px it falls back to a dot and the number. On a vertical panel it
+// MetricInfo.alarm). The numbers are in the tooltip and the popup. Under 24 px it falls back to a dot and the number. On a vertical panel it
 // stacks: graph, bar or ring, then the number, then a small label.
 import QtQuick
 import QtQuick.Layouts
@@ -164,25 +165,19 @@ Item {
         }
     }
 
-    // Everything else on a horizontal panel: one shape the panel's height. Its width depends
-    // only on the panel and the machine, never on the numbers, so the panel doesn't shift.
+    // Everything else on a horizontal panel: bars the panel's height. Their width depends only
+    // on the panel and the machine, never on the numbers, so the panel doesn't shift.
     Item {
         id: glance
         visible: !root.vertical && root.size === "glance"
         anchors.centerIn: parent
         readonly property real h: Math.max(root.thickness - 4, 1)
-        readonly property real gaugeLine: Math.max(3, Math.round(h * 0.14))
+        // A thick bar, and the gap between bars.
+        readonly property real thick: Math.max(6, Math.round(h * 0.42))
+        readonly property real gap: Math.max(2, Math.round(h * 0.12))
+        readonly property color track: Qt.alpha(Kirigami.Theme.textColor, 0.12)
         implicitHeight: h
-        implicitWidth: {
-            switch (root.metric) {
-            case "cpu":
-                return bars.implicitWidth;
-            case "network":
-                return mirror.width;
-            default:
-                return h;
-            }
-        }
+        implicitWidth: root.metric === "cpu" ? bars.implicitWidth : pair.implicitWidth
 
         ThreadBars {
             id: bars
@@ -196,54 +191,29 @@ Item {
             barWidth: Math.max(2, Math.round(glance.h * 0.1))
         }
 
-        Item {
-            visible: root.metric === "memory" || root.metric === "gpu"
-            width: glance.h
+        // Memory, GPU and network: a thick bar and a second, lighter or narrower one.
+        Row {
+            id: pair
+            visible: root.metric !== "cpu"
+            spacing: glance.gap
             height: glance.h
 
-            Ring {
-                anchors.fill: parent
-                value: root.info.fraction
-                color: root.info.liveColor
-                track: Qt.alpha(Kirigami.Theme.textColor, 0.12)
-                lineWidth: glance.gaugeLine
+            Meter {
+                width: glance.thick
+                height: glance.h
+                color: glance.track
+                fill: root.info.liveColor
+                value: root.metric === "network" ? root.info.downFraction : root.info.fraction
             }
-            Ring {
-                id: swapRing
-                visible: root.metric === "memory" && root.info.hasSwap
-                anchors.centerIn: parent
-                width: glance.h - glance.gaugeLine * 2 - 3
-                height: width
-                value: root.info.swapFraction
-                color: Qt.alpha(root.info.liveColor, 0.6)
-                track: Qt.alpha(Kirigami.Theme.textColor, 0.08)
-                lineWidth: Math.max(1.5, Math.round(glance.h * 0.05))
+            Meter {
+                // Memory without swap has nothing to show here.
+                visible: root.metric !== "memory" || root.info.hasSwap
+                width: root.metric === "memory" ? Math.max(3, Math.round(glance.thick / 2)) : glance.thick
+                height: glance.h
+                color: glance.track
+                fill: Qt.alpha(root.info.liveColor, 0.55)
+                value: ({ memory: root.info.swapFraction, gpu: root.info.vramFraction, network: root.info.upFraction })[root.metric] || 0
             }
-            Text {
-                anchors.centerIn: parent
-                // The space inside the rings.
-                width: (swapRing.visible ? swapRing.width - swapRing.lineWidth * 2 : glance.h - glance.gaugeLine * 2) - 2
-                horizontalAlignment: Text.AlignHCenter
-                fontSizeMode: Text.HorizontalFit
-                minimumPixelSize: 6
-                font.family: root.numberFont.family
-                font.weight: Font.DemiBold
-                font.features: { "tnum": 1 }
-                font.pixelSize: Math.max(8, Math.round(glance.h * 0.3))
-                text: root.info.value
-                color: Kirigami.Theme.textColor
-            }
-        }
-
-        Mirror {
-            id: mirror
-            visible: root.metric === "network"
-            width: Math.round(glance.h * 2.4)
-            height: glance.h
-            down: root.collector.spark
-            up: root.collector.sparkUp
-            color: root.info.liveColor
-            slots: root.collector.sparkPoints
         }
     }
 

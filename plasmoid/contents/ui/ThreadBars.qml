@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 
-// One bar per CPU thread, filled to its load, on a faint track the full height of the panel.
-// Readable from across the room by shape alone.
+// One bar per CPU thread, filled to its load, the full height of the panel.
 import QtQuick
 
 Row {
@@ -20,28 +19,13 @@ Row {
 
     Repeater {
         model: root.values.length
-        Rectangle {
-            id: bar
+        Meter {
             required property int index
-            readonly property real load: Math.min(Math.max(root.values[index] || 0, 0), 100) / 100
             width: root.barWidth
             height: root.barHeight
-            radius: 1
             color: root.track
-            Rectangle {
-                anchors.bottom: parent.bottom
-                width: parent.width
-                // Never quite empty, so an idle thread still shows where it is.
-                height: Math.max(1, parent.height * bar.load)
-                radius: 1
-                color: root.color
-                Behavior on height {
-                    NumberAnimation { duration: 250; easing.type: Easing.OutCubic }
-                }
-                Behavior on color {
-                    ColorAnimation { duration: 250 }
-                }
-            }
+            fill: root.color
+            value: (root.values[index] || 0) / 100
         }
     }
 }

@@ -11,7 +11,7 @@ Item {
     property string metric: "cpu"
     // The popup is open: also fetch what it shows.
     property bool detailed: false
-    // The panel view draws the last minute as a line (vertical panels, and network).
+    // The panel view draws the last minute as a line (vertical panels only).
     property bool wantSpark: true
 
     // A reply came from the collector at the last poll.

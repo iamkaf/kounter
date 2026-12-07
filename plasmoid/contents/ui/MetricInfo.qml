@@ -56,11 +56,22 @@ QtObject {
     // The color the panel view draws in now.
     readonly property color liveColor: alarm ? alarmColor : color
 
+    // GPU: share of video memory in use.
+    readonly property real vramFraction: available && s.gpu_mem_total ? s.gpu_mem_used / s.gpu_mem_total : 0
+    // Network: full is the fastest the collector has seen on this machine, so a full bar
+    // means "as fast as this connection goes". A collector too old to say counts 1 MB/s.
+    function rateFraction(bytesPerSec, peak) {
+        return Math.min(Math.max((bytesPerSec || 0) / (peak || 1e6), 0), 1);
+    }
+    readonly property real downFraction: available ? rateFraction(s.net_down, s.net_peak_down) : 0
+    readonly property real upFraction: available ? rateFraction(s.net_up, s.net_peak_up) : 0
+
     // Memory: share of swap in use, 0 when there is no swap.
     readonly property real swapFraction: available && s.swap_total ? s.swap_used / s.swap_total : 0
     readonly property bool hasSwap: available && (s.swap_total || 0) > 0
 
-    // 0 to 1, for bars and rings; network has none.
+    // 0 to 1, for bars and rings; network has none. The GPU counts its video encoder too,
+    // which can be busy while the 3D load sits near zero (recording, streaming).
     readonly property real fraction: {
         if (!available) {
             return 0;
@@ -71,7 +82,7 @@ QtObject {
         case "memory":
             return s.mem_total ? s.mem_used / s.mem_total : 0;
         case "gpu":
-            return (s.gpu || 0) / 100;
+            return Math.max(s.gpu || 0, s.gpu_encoder || 0) / 100;
         default:
             return 0;
         }

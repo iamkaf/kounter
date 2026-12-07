@@ -24,11 +24,12 @@ while it watches.
 - **The app.** An overview with live graphs, a per-thread heat grid and a GPU card, and a
   Processes screen with tree, flat and apps views, filters, a details pane, and suspend,
   priority and end-process actions. Built with [GPUI](https://www.gpui.rs/).
-- **Panel widgets you can read from across the room.** One widget per metric, the panel's
-  full height: a bar per CPU thread, rings for memory (with swap inside) and the GPU, and
-  network as download above a midline and upload below it. Each stays in its own color and
-  turns red only past a threshold. Click one for a minute of history, the per-thread grid
-  and the busiest processes. Pure QML.
+- **Panel widgets you can read from across the room.** One widget per metric, all solid
+  bars the panel's full height: one per CPU thread; memory with a thin swap bar beside it;
+  GPU load (counting the video encoder) beside video memory; download beside upload, where
+  full is the fastest your connection has gone. Each stays in its own color and turns red
+  only past a threshold. Click one for a minute of history, the per-thread grid and the
+  busiest processes. Pure QML.
 - **Tray icons.** `kounter-tray` puts CPU, memory and GPU load in the system tray, for
   desktops without Plasma's panel.
 - **NVIDIA GPUs** through NVML: load, video memory, encoder, temperature, power, clock, fan,
@@ -111,7 +112,8 @@ service, the D-Bus activation file, the desktop entries and the panel widget.
 - **Keys:** `/` focuses the process filter. On the Processes screen, `Delete` asks to end
   the selected process and `Enter` confirms; `Escape` backs out.
 
-Settings live in `~/.config/kounter/`.
+Settings live in `~/.config/kounter/`. What the collector learns, the fastest your network
+has gone, is kept in `~/.local/state/kounter/`.
 
 ## How it works
 

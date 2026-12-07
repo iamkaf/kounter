@@ -17,8 +17,8 @@ PlasmoidItem {
         id: poller
         metric: root.metric
         detailed: root.expanded
-        // The panel view draws lines only on vertical panels, and for network.
-        wantSpark: root.metric === "network" || Plasmoid.formFactor === PlasmaCore.Types.Vertical
+        // The panel view draws lines only on vertical panels.
+        wantSpark: Plasmoid.formFactor === PlasmaCore.Types.Vertical
     }
     MetricInfo {
         id: metricInfo
