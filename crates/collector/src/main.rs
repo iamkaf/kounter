@@ -1,5 +1,6 @@
 use kounter_collector::config;
-use kounter_collector::sampler::{Collector, MAX_TICK, MIN_TICK};
+use kounter_collector::hwmon::{self, Sensors};
+use kounter_collector::sampler::{self, Collector, MAX_TICK, MIN_TICK};
 use kounter_collector::service::Service;
 use kounter_proto::{BUS_NAME, OBJECT_PATH, sort, summary};
 use std::process::ExitCode;
@@ -9,8 +10,8 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "\
 Usage: kounter-collector [--tick <ms>] [--dump | --measure <secs>]
 
-Samples CPU, memory and processes and serves them on the session bus as
-io.github.iamkaf.Kounter.
+Samples CPU, memory, disks, network, sensors and processes and serves them on
+the session bus as io.github.iamkaf.Kounter.
 
   --tick <ms>   sampling interval, 250 to 5000 (default: the one saved in
                 ~/.config/kounter/collector.conf by the app's settings, or 1000)
@@ -244,6 +245,83 @@ fn dump(tick: Duration) {
             gpu,
             p.threads,
             p.name
+        );
+    }
+
+    println!(
+        "\n{:>10} {:>10} {:>10} {:>6}  model",
+        "disk", "size", "read/s", "busy%"
+    );
+    for d in c.disks() {
+        println!(
+            "{:>10} {:>10} {:>10} {:>6.1}  {}  (write/s {})",
+            d.name,
+            bytes(d.size),
+            bytes(d.read as u64),
+            d.busy,
+            d.model,
+            bytes(d.write as u64)
+        );
+    }
+
+    let started = Instant::now();
+    let filesystems = sampler::filesystems();
+    let took = started.elapsed();
+    println!(
+        "\n{:>14} {:>8} {:>10} {:>10}  mounts  (read in {took:.2?})",
+        "filesystem", "type", "used", "total"
+    );
+    for f in filesystems {
+        println!(
+            "{:>14} {:>8} {:>10} {:>10}  {}",
+            f.device,
+            f.fstype,
+            bytes(f.used),
+            bytes(f.total),
+            f.mounts.join(" ")
+        );
+    }
+
+    println!(
+        "\n{:>12} {:>8} {:>8} {:>10} {:>10} {:>10} {:>10}  addresses",
+        "interface", "kind", "state", "down/s", "up/s", "rx", "tx"
+    );
+    for i in c.interfaces() {
+        println!(
+            "{:>12} {:>8} {:>8} {:>10} {:>10} {:>10} {:>10}  {}",
+            i.name,
+            i.kind,
+            i.state,
+            bytes(i.down as u64),
+            bytes(i.up as u64),
+            bytes(i.rx_total),
+            bytes(i.tx_total),
+            i.addresses.join(" ")
+        );
+    }
+
+    let mut hwmon = Sensors::new(hwmon::HWMON);
+    let started = Instant::now();
+    let _ = hwmon.read(Instant::now());
+    let cold = started.elapsed();
+    let started = Instant::now();
+    let mut sensors = hwmon.read(Instant::now());
+    let warm = started.elapsed();
+    sensors.extend(c.gpu_sensors());
+    hwmon::sort(&mut sensors);
+    println!(
+        "\n{} sensors (hwmon read in {cold:.2?} the first time, finding the chips; then {warm:.2?})",
+        sensors.len()
+    );
+    for s in sensors {
+        let high = if s.high < 0.0 {
+            String::new()
+        } else {
+            format!("  (high {})", s.high)
+        };
+        println!(
+            "{:>40}  {:<12} {:<11} {:>9.3}{high}  {}",
+            s.chip, s.label, s.kind, s.value, s.id
         );
     }
 }

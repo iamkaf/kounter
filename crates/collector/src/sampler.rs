@@ -1,12 +1,18 @@
 use crate::files::{ProcDir, SysFile, pread_all, read_into};
 use crate::gpu::{self, Gpu, ProcUse, Reading};
 use crate::history::Ring;
-use crate::parse::{self, CpuTimes, MemInfo};
-use kounter_proto::{ProcessInfo, detail, metric, sort, summary};
+use crate::hwmon;
+use crate::parse::{self, CpuTimes, DiskStats, MemInfo};
+use kounter_proto::{
+    DiskInfo, FilesystemInfo, InterfaceInfo, ProcessInfo, SensorInfo, detail, metric, sort, summary,
+};
 use std::collections::HashMap;
+use std::ffi::{CStr, CString, OsStr};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -83,12 +89,42 @@ pub struct UnknownSort;
 /// A network interface as of the last sample.
 struct NetIf {
     name: Box<[u8]>,
-    /// Backed by a device (`/sys/class/net/<name>/device`). Only these count towards the
-    /// totals: traffic through a bridge, tunnel or VPN also crosses a physical interface, and
-    /// counting both would count it twice.
-    physical: bool,
+    /// [`WIRED`], [`WIRELESS`] or [`VIRTUAL`], decided when the interface first appears.
+    kind: &'static str,
     rx: u64,
     tx: u64,
+    /// Bytes per second over the last tick.
+    down: f64,
+    up: f64,
+    /// The `seq` of the sample that last listed it.
+    seen: u64,
+}
+
+const WIRED: &str = "wired";
+const WIRELESS: &str = "wireless";
+const VIRTUAL: &str = "virtual";
+
+impl NetIf {
+    /// Backed by a device. Only these count towards the totals: traffic through a bridge,
+    /// tunnel or VPN also crosses a physical interface, and counting both would count it twice.
+    fn physical(&self) -> bool {
+        self.kind != VIRTUAL
+    }
+}
+
+/// A device in `/proc/diskstats` as of the last sample.
+struct Disk {
+    name: Box<[u8]>,
+    /// A whole disk (see [`whole_disk`]). Partitions and virtual block devices are kept only
+    /// so they aren't looked up again every tick.
+    whole: bool,
+    model: String,
+    stats: DiskStats,
+    /// Bytes per second over the last tick.
+    read: f64,
+    write: f64,
+    /// Percent of the last tick with requests in flight.
+    busy: f64,
     /// The `seq` of the sample that last listed it.
     seen: u64,
 }
@@ -111,6 +147,8 @@ pub struct Collector {
     freq: Vec<SysFile>,
     temp: Option<SysFile>,
     net_dev: Option<SysFile>,
+    diskstats: Option<SysFile>,
+    loadavg: Option<SysFile>,
 
     total: CpuTimes,
     prev_total: CpuTimes,
@@ -135,6 +173,11 @@ pub struct Collector {
     /// The fastest `net_down` and `net_up` seen on this machine, kept across restarts by
     /// whoever calls [`Collector::set_net_peak`].
     net_peak: (f64, f64),
+    disks: Vec<Disk>,
+    /// Bytes per second over the last tick, whole disks only.
+    disk_read: f64,
+    disk_write: f64,
+    load: Option<[f64; 3]>,
 
     /// `None` without a GPU we can read.
     gpu: Option<Box<dyn Gpu>>,
@@ -167,6 +210,8 @@ pub struct Collector {
     hist_swap: Ring,
     hist_net_down: Ring,
     hist_net_up: Ring,
+    hist_disk_read: Ring,
+    hist_disk_write: Ring,
     hist_gpu: Ring,
     hist_gpu_mem: Ring,
 
@@ -209,6 +254,8 @@ impl Collector {
             freq: open_cpufreq(),
             temp: open_cpu_temp(),
             net_dev: SysFile::open("/proc/net/dev").ok(),
+            diskstats: SysFile::open("/proc/diskstats").ok(),
+            loadavg: SysFile::open("/proc/loadavg").ok(),
             total: CpuTimes::default(),
             prev_total: CpuTimes::default(),
             threads: Vec::new(),
@@ -226,6 +273,10 @@ impl Collector {
             net_down: 0.0,
             net_up: 0.0,
             net_peak: (NET_PEAK_FLOOR, NET_PEAK_FLOOR),
+            disks: Vec::new(),
+            disk_read: 0.0,
+            disk_write: 0.0,
+            load: None,
             gpu: gpu::open(),
             gpu_now: Reading::default(),
             gpu_procs: HashMap::new(),
@@ -248,6 +299,8 @@ impl Collector {
             hist_swap: Ring::new(capacity),
             hist_net_down: Ring::new(capacity),
             hist_net_up: Ring::new(capacity),
+            hist_disk_read: Ring::new(capacity),
+            hist_disk_write: Ring::new(capacity),
             hist_gpu: Ring::new(capacity),
             hist_gpu_mem: Ring::new(capacity),
             path: String::with_capacity(64),
@@ -275,6 +328,8 @@ impl Collector {
             &mut self.hist_swap,
             &mut self.hist_net_down,
             &mut self.hist_net_up,
+            &mut self.hist_disk_read,
+            &mut self.hist_disk_write,
             &mut self.hist_gpu,
             &mut self.hist_gpu_mem,
         ] {
@@ -313,6 +368,11 @@ impl Collector {
         self.sample_memory();
         self.sample_sensors();
         self.sample_network(dt);
+        self.sample_disks(dt);
+        self.load = self
+            .loadavg
+            .as_mut()
+            .and_then(|f| parse::loadavg(f.read().ok()?));
         if let Some(gpu) = &mut self.gpu {
             self.gpu_now = gpu.read();
         }
@@ -390,31 +450,33 @@ impl Collector {
             return;
         };
         let seq = self.seq;
+        let secs = dt.filter(|dt| !dt.is_zero()).map(|dt| dt.as_secs_f64());
         let (mut rx_delta, mut tx_delta) = (0u64, 0u64);
         for (name, rx, tx) in parse::net_dev(buf) {
-            let i = match self.net_ifs.iter().position(|n| *n.name == *name) {
-                Some(i) => i,
-                None => {
-                    // New interface (rare): look up once whether a device backs it.
-                    let physical = std::str::from_utf8(name).is_ok_and(|n| {
-                        n != "lo" && Path::new("/sys/class/net").join(n).join("device").exists()
-                    });
-                    self.net_ifs.push(NetIf {
-                        name: name.into(),
-                        physical,
-                        rx,
-                        tx,
-                        seen: seq,
-                    });
-                    continue;
-                }
+            let Some(n) = self.net_ifs.iter_mut().find(|n| *n.name == *name) else {
+                // New interface (rare): look up once what backs it.
+                self.net_ifs.push(NetIf {
+                    name: name.into(),
+                    kind: interface_kind(name),
+                    rx,
+                    tx,
+                    down: 0.0,
+                    up: 0.0,
+                    seen: seq,
+                });
+                continue;
             };
-            let n = &mut self.net_ifs[i];
             // Only an interface also listed last sample has a delta; one that went away and
             // came back starts over from its new counters.
-            if n.physical && n.seen + 1 == seq {
-                rx_delta += rx.saturating_sub(n.rx);
-                tx_delta += tx.saturating_sub(n.tx);
+            let (rx_d, tx_d) = if n.seen + 1 == seq {
+                (rx.saturating_sub(n.rx), tx.saturating_sub(n.tx))
+            } else {
+                (0, 0)
+            };
+            (n.down, n.up) = secs.map_or((0.0, 0.0), |s| (rx_d as f64 / s, tx_d as f64 / s));
+            if n.physical() {
+                rx_delta += rx_d;
+                tx_delta += tx_d;
             }
             (n.rx, n.tx, n.seen) = (rx, tx, seq);
         }
@@ -424,6 +486,59 @@ impl Collector {
             self.net_up = tx_delta as f64 / dt.as_secs_f64();
             self.net_peak.0 = self.net_peak.0.max(self.net_down);
             self.net_peak.1 = self.net_peak.1.max(self.net_up);
+        }
+    }
+
+    fn sample_disks(&mut self, dt: Option<Duration>) {
+        let Some(buf) = self.diskstats.as_mut().and_then(|f| f.read().ok()) else {
+            return;
+        };
+        let seq = self.seq;
+        let secs = dt.filter(|dt| !dt.is_zero()).map(|dt| dt.as_secs_f64());
+        let (mut read, mut write) = (0.0, 0.0);
+        for (name, stats) in parse::diskstats(buf) {
+            let Some(d) = self.disks.iter_mut().find(|d| *d.name == *name) else {
+                // New device (rare): look up once whether it is a whole disk, and its model.
+                let disk = std::str::from_utf8(name).ok().filter(|n| whole_disk(n));
+                let model = disk
+                    .and_then(|n| {
+                        std::fs::read_to_string(format!("/sys/block/{n}/device/model")).ok()
+                    })
+                    .map(|m| m.trim().to_owned())
+                    .unwrap_or_default();
+                self.disks.push(Disk {
+                    name: name.into(),
+                    whole: disk.is_some(),
+                    model,
+                    stats,
+                    read: 0.0,
+                    write: 0.0,
+                    busy: 0.0,
+                    seen: seq,
+                });
+                continue;
+            };
+            if d.whole {
+                (d.read, d.write, d.busy) = match secs {
+                    Some(s) if d.seen + 1 == seq => {
+                        let delta = |now: u64, before: u64| now.saturating_sub(before) as f64;
+                        let p = &d.stats;
+                        (
+                            delta(stats.sectors_read, p.sectors_read) * 512.0 / s,
+                            delta(stats.sectors_written, p.sectors_written) * 512.0 / s,
+                            (delta(stats.io_ticks, p.io_ticks) / 10.0 / s).min(100.0),
+                        )
+                    }
+                    _ => (0.0, 0.0, 0.0),
+                };
+                read += d.read;
+                write += d.write;
+            }
+            (d.stats, d.seen) = (stats, seq);
+        }
+        self.disks.retain(|d| d.seen == seq);
+        if secs.is_some() {
+            (self.disk_read, self.disk_write) = (read, write);
         }
     }
 
@@ -659,6 +774,8 @@ impl Collector {
             .push(percent(self.mem.swap_used(), self.mem.swap_total));
         self.hist_net_down.push(self.net_down);
         self.hist_net_up.push(self.net_up);
+        self.hist_disk_read.push(self.disk_read);
+        self.hist_disk_write.push(self.disk_write);
         if self.gpu.is_some() {
             self.hist_gpu.push(self.gpu_now.load);
             let (used, total) = self.gpu_now.memory.unwrap_or_default();
@@ -673,6 +790,8 @@ impl Collector {
             metric::SWAP => Some(&self.hist_swap),
             metric::NET_DOWN => Some(&self.hist_net_down),
             metric::NET_UP => Some(&self.hist_net_up),
+            metric::DISK_READ => Some(&self.hist_disk_read),
+            metric::DISK_WRITE => Some(&self.hist_disk_write),
             metric::GPU if self.gpu.is_some() => Some(&self.hist_gpu),
             metric::GPU_MEMORY if self.gpu.is_some() => Some(&self.hist_gpu_mem),
             _ => {
@@ -713,7 +832,7 @@ impl Collector {
     }
 
     pub fn summary(&self) -> HashMap<String, OwnedVariant> {
-        let mut m = HashMap::with_capacity(20);
+        let mut m = HashMap::with_capacity(40);
         let mut put = |k: &str, v: OwnedVariant| {
             m.insert(k.to_owned(), v);
         };
@@ -738,6 +857,7 @@ impl Collector {
         }
         put(summary::MEM_USED, self.mem.used().into());
         put(summary::MEM_TOTAL, self.mem.total.into());
+        put(summary::MEM_FREE, self.mem.free.into());
         put(summary::SWAP_USED, self.mem.swap_used().into());
         put(summary::SWAP_TOTAL, self.mem.swap_total.into());
         if self.net_dev.is_some() {
@@ -745,6 +865,19 @@ impl Collector {
             put(summary::NET_UP, self.net_up.into());
             put(summary::NET_PEAK_DOWN, self.net_peak.0.into());
             put(summary::NET_PEAK_UP, self.net_peak.1.into());
+        }
+        if self.diskstats.is_some() {
+            put(summary::DISK_READ, self.disk_read.into());
+            put(summary::DISK_WRITE, self.disk_write.into());
+        }
+        if let Some([l1, l5, l15]) = self.load {
+            put(summary::LOAD_1, l1.into());
+            put(summary::LOAD_5, l5.into());
+            put(summary::LOAD_15, l15.into());
+        }
+        let uptime = uptime_secs();
+        if uptime < f64::MAX {
+            put(summary::UPTIME, (uptime as u64).into());
         }
         if let Some(gpu) = &self.gpu {
             let r = &self.gpu_now;
@@ -921,6 +1054,92 @@ impl Collector {
         Some(m)
     }
 
+    /// Whole disks as of the last sample, by name. Disks without media (a card reader's empty
+    /// slot) are left out; their size is read now, as it changes when media goes in.
+    pub fn disks(&self) -> Vec<DiskInfo> {
+        let mut out: Vec<DiskInfo> = self
+            .disks
+            .iter()
+            .filter(|d| d.whole)
+            .filter_map(|d| {
+                let name = String::from_utf8_lossy(&d.name).into_owned();
+                let sectors = std::fs::read(format!("/sys/block/{name}/size")).ok()?;
+                let size = parse::single_u64(&sectors)?.saturating_mul(512);
+                (size > 0).then(|| DiskInfo {
+                    name,
+                    model: d.model.clone(),
+                    read: d.read,
+                    write: d.write,
+                    busy: d.busy,
+                    size,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Network interfaces as of the last sample, except loopback, physical ones first. Their
+    /// state and addresses are read now.
+    pub fn interfaces(&self) -> Vec<InterfaceInfo> {
+        let mut addresses = addresses();
+        let mut out: Vec<InterfaceInfo> = self
+            .net_ifs
+            .iter()
+            .filter(|n| *n.name != *b"lo")
+            .map(|n| {
+                let name = String::from_utf8_lossy(&n.name).into_owned();
+                let state = std::fs::read_to_string(format!("/sys/class/net/{name}/operstate"))
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_else(|_| "unknown".to_owned());
+                InterfaceInfo {
+                    kind: n.kind.to_owned(),
+                    state,
+                    down: n.down,
+                    up: n.up,
+                    rx_total: n.rx,
+                    tx_total: n.tx,
+                    addresses: addresses
+                        .remove(&name)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(IpAddr::to_string)
+                        .collect(),
+                    name,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            let virt = |i: &InterfaceInfo| i.kind == VIRTUAL;
+            virt(a).cmp(&virt(b)).then_with(|| a.name.cmp(&b.name))
+        });
+        out
+    }
+
+    /// The GPU's temperature and power as of the last sample, as sensors.
+    pub fn gpu_sensors(&self) -> Vec<SensorInfo> {
+        let mut out = Vec::new();
+        if let Some(gpu) = &self.gpu {
+            let r = &self.gpu_now;
+            let readings = [
+                ("GPU", hwmon::Kind::Temperature, r.temp, gpu.temp_limit()),
+                ("Board", hwmon::Kind::Power, r.power, r.power_limit),
+            ];
+            for (label, kind, value, high) in readings {
+                let Some(value) = value else { continue };
+                out.push(SensorInfo {
+                    chip: gpu.name().to_owned(),
+                    label: label.to_owned(),
+                    kind: kind.as_str().to_owned(),
+                    id: format!("{}/{}", gpu.source(), kind.as_str()),
+                    value,
+                    high: high.unwrap_or(-1.0),
+                });
+            }
+        }
+        out
+    }
+
     /// For `--dump`: a short description of each sensor that was found.
     pub fn describe(&self) -> String {
         let gpu = match &self.gpu {
@@ -1066,6 +1285,192 @@ fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     a.bytes()
         .map(|c| c.to_ascii_lowercase())
         .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+/// `wireless`, `wired` (backed by a device) or `virtual`.
+fn interface_kind(name: &[u8]) -> &'static str {
+    let Ok(name) = std::str::from_utf8(name) else {
+        return VIRTUAL;
+    };
+    let dir = Path::new("/sys/class/net").join(name);
+    if dir.join("wireless").exists() || dir.join("phy80211").exists() {
+        WIRELESS
+    } else if name != "lo" && dir.join("device").exists() {
+        WIRED
+    } else {
+        VIRTUAL
+    }
+}
+
+/// Each interface's addresses, IPv4 first. IPv6 link-local addresses (`fe80::`) are left out:
+/// every interface has one, and they are no use away from the link.
+fn addresses() -> HashMap<String, Vec<IpAddr>> {
+    let mut out: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: on success, getifaddrs points `list` at a list that is freed below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return out;
+    }
+    let mut node = list;
+    while !node.is_null() {
+        // SAFETY: `node` is a node of the list getifaddrs returned, which isn't freed yet.
+        let ifa = unsafe { &*node };
+        node = ifa.ifa_next;
+        if ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_addr` points at a socket address of the family it names.
+        let addr = unsafe {
+            match i32::from((*ifa.ifa_addr).sa_family) {
+                libc::AF_INET => {
+                    let sa = &*ifa.ifa_addr.cast::<libc::sockaddr_in>();
+                    IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)))
+                }
+                libc::AF_INET6 => {
+                    let sa = &*ifa.ifa_addr.cast::<libc::sockaddr_in6>();
+                    IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr))
+                }
+                _ => continue,
+            }
+        };
+        if let IpAddr::V6(v6) = addr
+            && v6.is_unicast_link_local()
+        {
+            continue;
+        }
+        // SAFETY: `ifa_name` is a NUL-terminated string in the same list.
+        let name = unsafe { CStr::from_ptr(ifa.ifa_name) };
+        out.entry(name.to_string_lossy().into_owned())
+            .or_default()
+            .push(addr);
+    }
+    // SAFETY: `list` came from getifaddrs and is freed once, after its last use.
+    unsafe { libc::freeifaddrs(list) };
+    for addrs in out.values_mut() {
+        addrs.sort_by_key(IpAddr::is_ipv6);
+    }
+    out
+}
+
+/// A whole disk backed by hardware: it has `/sys/block/<name>/device`. That leaves out
+/// partitions (not in `/sys/block`) and the virtual devices whose traffic also reaches a disk
+/// or none at all: loop, ram, zram, device-mapper, md and nbd. Optical drives (`sr*`) are left
+/// out too.
+fn whole_disk(name: &str) -> bool {
+    !name.starts_with("sr") && Path::new("/sys/block").join(name).join("device").exists()
+}
+
+/// On-disk filesystems. Not listed: read-only images (squashfs, erofs: snaps and AppImages,
+/// always full), optical media (iso9660, udf), and zfs, whose datasets aren't mounted from a
+/// `/dev` path.
+const DISK_FILESYSTEMS: &[&[u8]] = &[
+    b"ext2",
+    b"ext3",
+    b"ext4",
+    b"xfs",
+    b"btrfs",
+    b"bcachefs",
+    b"f2fs",
+    b"jfs",
+    b"reiserfs",
+    b"nilfs2",
+    b"vfat",
+    b"msdos",
+    b"exfat",
+    b"ntfs",
+    b"ntfs3",
+    b"fuseblk",
+    b"hfs",
+    b"hfsplus",
+];
+
+/// Mounted on-disk filesystems, one entry per filesystem, read now. A filesystem whose size
+/// can't be read is left out.
+pub fn filesystems() -> Vec<FilesystemInfo> {
+    let Ok(buf) = std::fs::read("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    let mut out: Vec<FilesystemInfo> = disk_mounts(&buf)
+        .into_iter()
+        .filter_map(|g| {
+            let (used, total) = g.mounts.iter().find_map(|m| statvfs(m))?;
+            Some(FilesystemInfo {
+                device: device_name(g.source),
+                fstype: String::from_utf8_lossy(g.fstype).into_owned(),
+                mounts: g
+                    .mounts
+                    .iter()
+                    .map(|m| String::from_utf8_lossy(m).into_owned())
+                    .collect(),
+                used,
+                total,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.mounts.cmp(&b.mounts));
+    out
+}
+
+/// Every mount of one filesystem.
+struct MountGroup<'a> {
+    dev: &'a [u8],
+    source: &'a [u8],
+    fstype: &'a [u8],
+    /// Unescaped, shortest first.
+    mounts: Vec<Vec<u8>>,
+}
+
+/// Mounts of on-disk filesystems from `/dev`, grouped by filesystem.
+fn disk_mounts(buf: &[u8]) -> Vec<MountGroup<'_>> {
+    let mut groups: Vec<MountGroup> = Vec::new();
+    for m in parse::mountinfo(buf) {
+        if !m.source.starts_with(b"/dev/") || !DISK_FILESYSTEMS.contains(&m.fstype) {
+            continue;
+        }
+        let point = parse::unescape_mount(m.mount_point);
+        match groups.iter_mut().find(|g| g.dev == m.dev) {
+            Some(g) => g.mounts.push(point),
+            None => groups.push(MountGroup {
+                dev: m.dev,
+                source: m.source,
+                fstype: m.fstype,
+                mounts: vec![point],
+            }),
+        }
+    }
+    for g in &mut groups {
+        g.mounts
+            .sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        g.mounts.dedup();
+    }
+    groups
+}
+
+/// The kernel's name for a device path: `/dev/mapper/luks-…` is `dm-0`.
+fn device_name(source: &[u8]) -> String {
+    let path = Path::new(OsStr::from_bytes(source));
+    let resolved = std::fs::canonicalize(path).ok();
+    let name = resolved.as_deref().unwrap_or(path).file_name();
+    name.map_or_else(
+        || String::from_utf8_lossy(source).into_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// Bytes used and in all, counted as `df` does.
+fn statvfs(path: &[u8]) -> Option<(u64, u64)> {
+    let path = CString::new(path).ok()?;
+    // SAFETY: an all-zero statvfs is a valid value for statvfs to overwrite.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `st` is valid to write to.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let block = st.f_frsize;
+    Some((
+        st.f_blocks.saturating_sub(st.f_bfree).saturating_mul(block),
+        st.f_blocks.saturating_mul(block),
+    ))
 }
 
 /// One `scaling_cur_freq` file per hardware thread that has cpufreq.
@@ -1222,6 +1627,86 @@ mod tests {
         assert_eq!(samples_in(SPARKLINE, Duration::from_millis(250)), 240);
         assert_eq!(samples_in(SPARKLINE, Duration::from_secs(5)), 12);
         assert_eq!(samples_in(Duration::ZERO, Duration::from_secs(1)), 1);
+    }
+
+    #[test]
+    fn groups_mounts_by_filesystem() {
+        // Source, type and mount points of each group.
+        let rows = |buf| -> Vec<String> {
+            disk_mounts(buf)
+                .iter()
+                .map(|g| {
+                    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+                    let mounts: Vec<String> = g.mounts.iter().map(|m| text(m)).collect();
+                    format!("{} {} {}", text(g.source), text(g.fstype), mounts.join(","))
+                })
+                .collect()
+        };
+        assert_eq!(
+            rows(include_bytes!("../tests/fixtures/mountinfo")),
+            [
+                "/dev/nvme0n1p3 btrfs /,/home",
+                "/dev/nvme0n1p2 ext4 /boot",
+                "/dev/sda1 btrfs /mnt/pny",
+                "/dev/nvme0n1p1 vfat /boot/efi",
+            ]
+        );
+        // Snap images and filesystems not on a block device stay out; the same filesystem
+        // mounted twice is one entry.
+        let more = b"1 0 7:3 / /snap/core/1 ro - squashfs /dev/loop3 ro\n\
+            2 0 0:40 / /mnt/nas rw - nfs4 server:/export rw\n\
+            3 0 8:17 / /media/My\\040Disk rw - exfat /dev/sdb1 rw\n\
+            4 0 8:17 / /run/x rw - exfat /dev/sdb1 rw\n";
+        assert_eq!(rows(more), ["/dev/sdb1 exfat /run/x,/media/My Disk"]);
+    }
+
+    #[test]
+    fn device_names() {
+        assert_eq!(device_name(b"/dev/nowhere/sdz9"), "sdz9");
+    }
+
+    /// Runs against the live `/proc` and `/sys` of whatever machine runs the tests.
+    #[test]
+    fn reads_disks_interfaces_and_sensors() {
+        let mut c = Collector::new(MIN_TICK);
+        c.sample();
+        std::thread::sleep(MIN_TICK);
+        c.sample();
+        let s = c.summary();
+        for key in [
+            summary::MEM_FREE,
+            summary::DISK_READ,
+            summary::LOAD_1,
+            summary::LOAD_15,
+            summary::UPTIME,
+        ] {
+            assert!(s.contains_key(key), "missing {key}");
+        }
+        assert_eq!(c.history(metric::DISK_WRITE, 60).unwrap().len(), 1);
+        let disks = c.disks();
+        assert!(disks.windows(2).all(|w| w[0].name < w[1].name));
+        for d in &disks {
+            assert!(d.size > 0 && (0.0..=100.0).contains(&d.busy), "{d:?}");
+            assert!(!d.name.starts_with("loop") && !d.name.starts_with("zram"));
+        }
+        let ifs = c.interfaces();
+        assert!(ifs.iter().all(|i| i.name != "lo"));
+        let physical = |i: &InterfaceInfo| i.kind != VIRTUAL;
+        assert!(ifs.windows(2).all(|w| physical(&w[0]) >= physical(&w[1])));
+        for i in &ifs {
+            let v6 = i.addresses.iter().position(|a| a.contains(':'));
+            let v4 = i.addresses.iter().rposition(|a| a.contains('.'));
+            assert!(v4.zip(v6).is_none_or(|(v4, v6)| v4 < v6), "{i:?}");
+        }
+        let mut sensors = hwmon::Sensors::new(hwmon::HWMON).read(Instant::now());
+        sensors.extend(c.gpu_sensors());
+        for s in &sensors {
+            assert!(!s.chip.is_empty() && !s.label.is_empty() && !s.id.is_empty());
+        }
+        let fs = filesystems();
+        for f in &fs {
+            assert!(f.used <= f.total && !f.mounts.is_empty(), "{f:?}");
+        }
     }
 
     /// Runs against the live `/proc` of whatever machine runs the tests.

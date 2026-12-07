@@ -35,6 +35,11 @@ pub fn single_u64(buf: &[u8]) -> Option<u64> {
     parse_u64(buf.trim_ascii())
 }
 
+/// A sysfs file holding one number that may be negative, such as `temp1_input`.
+pub fn single_i64(buf: &[u8]) -> Option<i64> {
+    parse_i64(buf.trim_ascii())
+}
+
 /// Jiffies from one `cpu` line of `/proc/stat`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CpuTimes {
@@ -123,6 +128,7 @@ pub fn proc_stat(buf: &[u8], total: &mut CpuTimes, per_thread: &mut Vec<CpuTimes
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MemInfo {
     pub total: u64,
+    pub free: u64,
     pub available: u64,
     pub swap_total: u64,
     pub swap_free: u64,
@@ -147,6 +153,7 @@ pub fn meminfo(buf: &[u8]) -> Option<MemInfo> {
         };
         let slot = match &line[..colon] {
             b"MemTotal" => &mut m.total,
+            b"MemFree" => &mut m.free,
             b"MemAvailable" => &mut m.available,
             b"SwapTotal" => &mut m.swap_total,
             b"SwapFree" => &mut m.swap_free,
@@ -154,7 +161,7 @@ pub fn meminfo(buf: &[u8]) -> Option<MemInfo> {
         };
         *slot = parse_u64(fields(&line[colon + 1..]).next()?)? * 1024;
         found += 1;
-        if found == 4 {
+        if found == 5 {
             return Some(m);
         }
     }
@@ -371,6 +378,98 @@ pub fn cpu_list(buf: &[u8]) -> Option<Vec<usize>> {
     Some(cpus)
 }
 
+/// The 1-, 5- and 15-minute load averages in `/proc/loadavg`.
+pub fn loadavg(buf: &[u8]) -> Option<[f64; 3]> {
+    let mut it = fields(buf.trim_ascii_end());
+    let mut next = || -> Option<f64> { std::str::from_utf8(it.next()?).ok()?.parse().ok() };
+    Some([next()?, next()?, next()?])
+}
+
+/// One device's counters in `/proc/diskstats`. Sectors are 512 bytes whatever the hardware's
+/// sector size.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DiskStats {
+    pub sectors_read: u64,
+    pub sectors_written: u64,
+    /// Milliseconds the device had requests in flight.
+    pub io_ticks: u64,
+}
+
+/// Each device in `/proc/diskstats`, partitions and virtual devices included.
+pub fn diskstats(buf: &[u8]) -> impl Iterator<Item = (&[u8], DiskStats)> {
+    // `major minor name reads merged sectors ms writes merged sectors ms in_flight io_ticks …`
+    buf.split(|&b| b == b'\n').filter_map(|line| {
+        let mut f = fields(line).skip(2);
+        let name = f.next()?;
+        let sectors_read = parse_u64(f.nth(2)?)?;
+        let sectors_written = parse_u64(f.nth(3)?)?;
+        let io_ticks = parse_u64(f.nth(2)?)?;
+        Some((
+            name,
+            DiskStats {
+                sectors_read,
+                sectors_written,
+                io_ticks,
+            },
+        ))
+    })
+}
+
+/// The fields Kounter uses from one line of `/proc/[pid]/mountinfo`. Paths are as the kernel
+/// writes them, with space, tab, newline and backslash escaped as octal (`\040`); see
+/// [`unescape_mount`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mount<'a> {
+    /// `major:minor` of the filesystem: the same for every mount of one filesystem (btrfs
+    /// subvolumes included), even when it isn't the block device's own number.
+    pub dev: &'a [u8],
+    pub mount_point: &'a [u8],
+    pub fstype: &'a [u8],
+    pub source: &'a [u8],
+}
+
+/// Each mount in `/proc/[pid]/mountinfo`: `id parent major:minor root mount_point options
+/// [optional fields…] - fstype source super_options`.
+pub fn mountinfo(buf: &[u8]) -> impl Iterator<Item = Mount<'_>> {
+    buf.split(|&b| b == b'\n').filter_map(|line| {
+        let mut f = fields(line).skip(2);
+        let dev = f.next()?;
+        let mount_point = f.nth(1)?;
+        let mut f = f.skip_while(|&field| field != b"-").skip(1);
+        Some(Mount {
+            dev,
+            mount_point,
+            fstype: f.next()?,
+            source: f.next()?,
+        })
+    })
+}
+
+/// Undo the octal escapes (`\040`) of a path in `mountinfo`.
+pub fn unescape_mount(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let octal = s
+            .get(i + 1..i + 4)
+            .filter(|d| s[i] == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)))
+            .and_then(|d| {
+                u8::try_from(d.iter().fold(0u32, |n, c| n * 8 + u32::from(c - b'0'))).ok()
+            });
+        match octal {
+            Some(byte) => {
+                out.push(byte);
+                i += 4;
+            }
+            None => {
+                out.push(s[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +557,77 @@ mod tests {
     }
 
     #[test]
+    fn load_averages() {
+        assert_eq!(
+            loadavg(include_bytes!("../tests/fixtures/loadavg")),
+            Some([0.99, 1.11, 0.78])
+        );
+        assert_eq!(loadavg(b"0.5 1\n"), None);
+        assert_eq!(loadavg(b""), None);
+    }
+
+    #[test]
+    fn diskstats_devices() {
+        let all: Vec<_> = diskstats(include_bytes!("../tests/fixtures/diskstats")).collect();
+        let names: Vec<_> = all.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                &b"sda"[..],
+                b"sda1",
+                b"nvme0n1",
+                b"nvme0n1p1",
+                b"nvme0n1p2",
+                b"nvme0n1p3",
+                b"zram0"
+            ]
+        );
+        assert_eq!(
+            all[2].1,
+            DiskStats {
+                sectors_read: 2_357_389_014,
+                sectors_written: 8_281_157_754,
+                io_ticks: 14_128_109,
+            }
+        );
+        assert_eq!(diskstats(b"").count(), 0);
+        assert_eq!(diskstats(b" 8 0 sda 1 2 3\n").count(), 0);
+    }
+
+    #[test]
+    fn mounts() {
+        let all: Vec<_> = mountinfo(include_bytes!("../tests/fixtures/mountinfo")).collect();
+        assert_eq!(all.len(), 33);
+        assert_eq!(
+            all[0],
+            Mount {
+                dev: b"0:35",
+                mount_point: b"/",
+                fstype: b"btrfs",
+                source: b"/dev/nvme0n1p3",
+            }
+        );
+        let home = all.iter().find(|m| m.mount_point == b"/home").unwrap();
+        assert_eq!(home.dev, all[0].dev);
+        let efi = all.iter().find(|m| m.mount_point == b"/boot/efi").unwrap();
+        assert_eq!((efi.dev, efi.fstype), (&b"259:1"[..], &b"vfat"[..]));
+        // No optional fields before the separator.
+        let bare = b"36 25 8:1 / /mnt/My\\040Disk rw - ext4 /dev/sdb1 rw\n";
+        let m = mountinfo(bare).next().unwrap();
+        assert_eq!((m.fstype, m.source), (&b"ext4"[..], &b"/dev/sdb1"[..]));
+        assert_eq!(unescape_mount(m.mount_point), b"/mnt/My Disk");
+        assert_eq!(mountinfo(b"36 25 8:1 / /mnt rw\n").count(), 0);
+    }
+
+    #[test]
+    fn mount_escapes() {
+        assert_eq!(unescape_mount(b"/a\\011b\\134c\\012"), b"/a\tb\\c\n");
+        // Not an escape: left as it is.
+        assert_eq!(unescape_mount(b"/a\\9b\\04"), b"/a\\9b\\04");
+        assert_eq!(unescape_mount(b"\\777"), b"\\777");
+    }
+
+    #[test]
     fn numbers() {
         assert_eq!(parse_u64(b"0"), Some(0));
         assert_eq!(parse_u64(b"18446744073709551615"), Some(u64::MAX));
@@ -466,6 +636,7 @@ mod tests {
         assert_eq!(parse_u64(b"12a"), None);
         assert_eq!(parse_i64(b"-20"), Some(-20));
         assert_eq!(single_u64(b"4871234\n"), Some(4_871_234));
+        assert_eq!(single_i64(b"-128000\n"), Some(-128_000));
     }
 
     #[test]
@@ -528,6 +699,8 @@ mod tests {
         assert!(m.available <= m.total);
         assert_eq!(m.total % 1024, 0);
         assert!(m.used() < m.total);
+        assert_eq!(m.free, 1_537_060 * 1024);
+        assert!(m.free <= m.available);
         assert!(meminfo(b"MemTotal: 1 kB\n").is_none());
     }
 

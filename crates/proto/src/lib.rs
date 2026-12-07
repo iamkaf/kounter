@@ -34,6 +34,10 @@ pub mod metric {
     pub const NET_UP: &str = "net_up";
     /// GPU load, percent. Unknown metric on a machine without a readable GPU.
     pub const GPU: &str = "gpu";
+    /// Bytes per second read from storage, all disks together (see [`super::summary::DISK_READ`]).
+    pub const DISK_READ: &str = "disk_read";
+    /// Bytes per second written to storage, all disks together.
+    pub const DISK_WRITE: &str = "disk_write";
     /// Video memory in use as a share of the installed amount.
     pub const GPU_MEMORY: &str = "gpu_mem";
 }
@@ -63,6 +67,9 @@ pub mod summary {
     pub const MEM_USED: &str = "mem_used";
     /// `t`: bytes.
     pub const MEM_TOTAL: &str = "mem_total";
+    /// `t`: bytes of memory nothing uses at all (`MemFree`). What lies between `mem_used`
+    /// and this is cache the kernel gives back when asked: `mem_total − mem_used − mem_free`.
+    pub const MEM_FREE: &str = "mem_free";
     /// `t`: bytes.
     pub const SWAP_USED: &str = "swap_used";
     /// `t`: bytes.
@@ -100,6 +107,20 @@ pub mod summary {
     pub const GPU_CLOCK_MHZ: &str = "gpu_clock_mhz";
     /// `d`: fan speed, percent of its maximum (the fastest fan, if there are several).
     pub const GPU_FAN: &str = "gpu_fan";
+    /// `d`: bytes per second read from storage over the last tick, whole disks only (no
+    /// partitions, loop devices, RAM disks or device-mapper volumes, whose traffic also
+    /// reaches a disk).
+    pub const DISK_READ: &str = "disk_read";
+    /// `d`: bytes per second written to storage; see [`DISK_READ`].
+    pub const DISK_WRITE: &str = "disk_write";
+    /// `d`: the 1-minute load average, from `/proc/loadavg`.
+    pub const LOAD_1: &str = "load_1";
+    /// `d`: the 5-minute load average.
+    pub const LOAD_5: &str = "load_5";
+    /// `d`: the 15-minute load average.
+    pub const LOAD_15: &str = "load_15";
+    /// `t`: seconds since boot.
+    pub const UPTIME: &str = "uptime";
     /// `u`: number of processes. Present only while some client is calling `Processes()` or
     /// `ProcessDetail()`, since only then does the collector scan them.
     pub const PROCESSES: &str = "processes";
@@ -135,6 +156,79 @@ pub struct ProcessInfo {
     /// The desktop application the process belongs to (`org.kde.konsole`), from the systemd
     /// scope or service the desktop launched it in; empty for everything else.
     pub app: String,
+}
+
+/// One disk in `Disks()`. D-Bus signature `(ssdddt)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct DiskInfo {
+    /// The kernel's name for it: `nvme0n1`, `sda`.
+    pub name: String,
+    /// The model the drive reports (`Samsung SSD 990 PRO 2TB`); empty when unknown.
+    pub model: String,
+    /// Bytes per second read over the last tick.
+    pub read: f64,
+    /// Bytes per second written over the last tick.
+    pub write: f64,
+    /// Percent of the last tick the disk had requests in flight (`io_ticks`), 0 to 100.
+    pub busy: f64,
+    /// Capacity, bytes.
+    pub size: u64,
+}
+
+/// One mounted filesystem in `Filesystems()`. D-Bus signature `(ssastt)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct FilesystemInfo {
+    /// The block device it lives on, without `/dev/`: `nvme0n1p3`, `dm-0`.
+    pub device: String,
+    /// `ext4`, `btrfs`, `vfat`, …
+    pub fstype: String,
+    /// Where it is mounted, shortest first. A btrfs volume mounted at `/` and `/home` is one
+    /// filesystem with two mount points.
+    pub mounts: Vec<String>,
+    /// Bytes in use (total minus free, as `df` counts it).
+    pub used: u64,
+    /// Bytes in all.
+    pub total: u64,
+}
+
+/// One network interface in `Interfaces()`. D-Bus signature `(sssddttas)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct InterfaceInfo {
+    /// `enp6s0`, `wlan0`, `tailscale0`.
+    pub name: String,
+    /// `wired`, `wireless` or `virtual` (no device behind it: bridges, tunnels, VPNs).
+    pub kind: String,
+    /// The kernel's `operstate`: `up`, `down`, `dormant`, `unknown`, …
+    pub state: String,
+    /// Bytes per second received over the last tick.
+    pub down: f64,
+    /// Bytes per second sent over the last tick.
+    pub up: f64,
+    /// Bytes received since the interface appeared.
+    pub rx_total: u64,
+    /// Bytes sent since the interface appeared.
+    pub tx_total: u64,
+    /// IPv4 and IPv6 addresses, without prefix length; IPv4 first.
+    pub addresses: Vec<String>,
+}
+
+/// One hardware sensor in `Sensors()`. D-Bus signature `(ssssdd)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct SensorInfo {
+    /// What the sensor belongs to, readable and unique per chip: `CPU (k10temp)`,
+    /// `nvme0 (Samsung SSD 990 PRO 2TB)`, `nct6798`.
+    pub chip: String,
+    /// The sensor's label (`Tctl`, `Composite`, `fan2`).
+    pub label: String,
+    /// `temperature` (°C), `fan` (RPM), `power` (W), `voltage` (V) or `current` (A).
+    pub kind: String,
+    /// A stable identifier for the sensor, to keep its history across calls: the hwmon
+    /// chip's device path and the input's file name.
+    pub id: String,
+    pub value: f64,
+    /// The point the chip calls critical (or else its maximum), same unit; negative when it
+    /// names none.
+    pub high: f64,
 }
 
 /// Keys of the `ProcessDetail()` dictionary. Keys whose value the collector can't read (the
@@ -234,6 +328,20 @@ pub trait Kounter {
     /// such process exists. Calling it keeps a 60-second CPU history of the process (for as
     /// long as calls keep coming, at least every 10 seconds) and keeps processes scanned.
     async fn process_detail(&self, pid: u32) -> zbus::Result<HashMap<String, OwnedVariant>>;
+
+    /// Each disk, as of the last sample: whole disks only (see [`summary::DISK_READ`]).
+    async fn disks(&self) -> zbus::Result<Vec<DiskInfo>>;
+
+    /// Mounted filesystems backed by a block device, one entry per device. Read when called.
+    async fn filesystems(&self) -> zbus::Result<Vec<FilesystemInfo>>;
+
+    /// Network interfaces as of the last sample, except loopback; addresses are read when
+    /// called. Physical interfaces first.
+    async fn interfaces(&self) -> zbus::Result<Vec<InterfaceInfo>>;
+
+    /// Every temperature, fan, power, voltage and current sensor the kernel's hwmon drivers
+    /// expose, plus the GPU's (from NVML), read when called. Sorted by chip, then label.
+    async fn sensors(&self) -> zbus::Result<Vec<SensorInfo>>;
 
     /// Sample every `ms` milliseconds (250 to 5000) from now on, and remember it across
     /// restarts. Returns the interval in effect. The hour of history keeps its newest samples.

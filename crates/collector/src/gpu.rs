@@ -37,6 +37,8 @@ pub trait Gpu: Send {
     fn name(&self) -> &str;
     /// How it is read (`NVML`).
     fn source(&self) -> &'static str;
+    /// The temperature the card shuts down at, °C.
+    fn temp_limit(&self) -> Option<f64>;
     fn read(&mut self) -> Reading;
     /// Fill `out` with every process that has the card open, by PID.
     fn processes(&mut self, out: &mut HashMap<u32, ProcUse>);
@@ -51,7 +53,7 @@ mod nvidia {
     use super::{Gpu, ProcUse, Reading};
     use nvml_wrapper::Nvml;
     use nvml_wrapper::device::Device;
-    use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
+    use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor, TemperatureThreshold};
     use nvml_wrapper::enums::device::UsedGpuMemory;
     use std::collections::HashMap;
 
@@ -60,6 +62,7 @@ mod nvidia {
     pub struct Nvidia {
         device: Device<'static>,
         name: String,
+        temp_limit: Option<f64>,
         fans: u32,
         /// Reading the fan takes the driver half a millisecond, far more than anything else
         /// here, and fans change slowly: read it every few calls.
@@ -79,9 +82,14 @@ mod nvidia {
             let device = nvml.device_by_index(0).ok()?;
             let name = device.name().unwrap_or_else(|_| "NVIDIA GPU".to_owned());
             let fans = device.num_fans().unwrap_or(0);
+            let temp_limit = device
+                .temperature_threshold(TemperatureThreshold::Shutdown)
+                .ok()
+                .map(f64::from);
             let mut gpu = Self {
                 device,
                 name,
+                temp_limit,
                 fans,
                 fan: None,
                 reads: 0,
@@ -100,6 +108,10 @@ mod nvidia {
 
         fn source(&self) -> &'static str {
             "NVML"
+        }
+
+        fn temp_limit(&self) -> Option<f64> {
+            self.temp_limit
         }
 
         fn read(&mut self) -> Reading {

@@ -1,5 +1,9 @@
+use crate::hwmon::{self, Sensors};
 use crate::sampler::Collector;
-use kounter_proto::{APP_BUS_NAME, APP_INTERFACE, APP_OBJECT_PATH, ProcessInfo};
+use kounter_proto::{
+    APP_BUS_NAME, APP_INTERFACE, APP_OBJECT_PATH, DiskInfo, FilesystemInfo, InterfaceInfo,
+    ProcessInfo, SensorInfo,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use zbus::object_server::SignalEmitter;
@@ -9,11 +13,17 @@ use zbus::{OwnedVariant, fdo, interface};
 /// the same lock only while it takes a sample.
 pub struct Service {
     collector: Arc<Mutex<Collector>>,
+    /// Apart from the collector: some sensors take a millisecond or two each to read (NVMe
+    /// drives, memory modules on I²C), and the sampler shouldn't wait for them.
+    hwmon: Mutex<Sensors>,
 }
 
 impl Service {
     pub fn new(collector: Arc<Mutex<Collector>>) -> Self {
-        Self { collector }
+        Self {
+            collector,
+            hwmon: Mutex::new(Sensors::new(hwmon::HWMON)),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Collector> {
@@ -62,6 +72,30 @@ impl Service {
         self.lock()
             .process_detail(pid)
             .ok_or_else(|| fdo::Error::InvalidArgs(format!("no process {pid}")))
+    }
+
+    fn disks(&self) -> Vec<DiskInfo> {
+        self.lock().disks()
+    }
+
+    /// Needs nothing from the sampler, so it doesn't hold up a tick.
+    fn filesystems(&self) -> Vec<FilesystemInfo> {
+        crate::sampler::filesystems()
+    }
+
+    fn interfaces(&self) -> Vec<InterfaceInfo> {
+        self.lock().interfaces()
+    }
+
+    fn sensors(&self) -> Vec<SensorInfo> {
+        let mut out = self
+            .hwmon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read(std::time::Instant::now());
+        out.extend(self.lock().gpu_sensors());
+        hwmon::sort(&mut out);
+        out
     }
 
     /// Sample every `ms` milliseconds (250 to 5000) from now on, and remember it. Returns the

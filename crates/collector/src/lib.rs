@@ -5,6 +5,7 @@ pub mod config;
 pub mod files;
 pub mod gpu;
 pub mod history;
+pub mod hwmon;
 pub mod parse;
 pub mod sampler;
 pub mod service;
