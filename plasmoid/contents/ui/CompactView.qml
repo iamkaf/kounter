@@ -20,6 +20,11 @@ Item {
     required property var info
     required property var collector
     property bool vertical: false
+    // CPU: a bar per "threads", per "cores", or one for the "total".
+    property string cpuBars: "threads"
+    // The second bar beside memory, GPU and network.
+    property bool secondBar: true
+    readonly property bool perThreadBars: metric === "cpu" && cpuBars !== "total"
     // The panel's thickness, in pixels.
     property real thickness: vertical ? width : height
 
@@ -177,24 +182,29 @@ Item {
         readonly property real gap: Math.max(2, Math.round(h * 0.12))
         readonly property color track: Qt.alpha(Kirigami.Theme.textColor, 0.12)
         implicitHeight: h
-        implicitWidth: root.metric === "cpu" ? bars.implicitWidth : pair.implicitWidth
+        implicitWidth: root.perThreadBars ? bars.implicitWidth : pair.implicitWidth
 
         ThreadBars {
             id: bars
-            visible: root.metric === "cpu"
+            visible: root.perThreadBars
             anchors.verticalCenter: parent.verticalCenter
-            // Until the first per-thread reply, empty bars as many as the machine has threads.
-            values: root.collector.threads.length > 0 ? root.collector.threads : new Array(root.info.s.cpu_threads || 0).fill(0)
+            // Per core once the collector has answered, per thread until then (or from a
+            // collector too old to say). Before the first reply, empty bars as many as the
+            // machine has threads.
+            values: root.cpuBars === "cores" && root.collector.cores.length > 0 ? root.collector.cores
+                : root.collector.threads.length > 0 ? root.collector.threads
+                : new Array(root.info.s.cpu_threads || 0).fill(0)
             color: root.info.liveColor
             track: Qt.alpha(Kirigami.Theme.textColor, 0.12)
             barHeight: glance.h
             barWidth: Math.max(2, Math.round(glance.h * 0.1))
         }
 
-        // Memory, GPU and network: a thick bar and a second, lighter or narrower one.
+        // Memory, GPU and network: a thick bar and a second, lighter or narrower one. The
+        // whole CPU, as one bar: the thick bar alone.
         Row {
             id: pair
-            visible: root.metric !== "cpu"
+            visible: !root.perThreadBars
             spacing: glance.gap
             height: glance.h
 
@@ -207,7 +217,7 @@ Item {
             }
             Meter {
                 // Memory without swap has nothing to show here.
-                visible: root.metric !== "memory" || root.info.hasSwap
+                visible: root.metric !== "cpu" && root.secondBar && (root.metric !== "memory" || root.info.hasSwap)
                 width: root.metric === "memory" ? Math.max(3, Math.round(glance.thick / 2)) : glance.thick
                 height: glance.h
                 color: glance.track

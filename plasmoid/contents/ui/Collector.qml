@@ -1,6 +1,7 @@
 // Polls the Kounter collector over the session bus once per collector tick. On the panel only
-// `Summary()`, plus the per-thread load for CPU and the sparklines where the view draws them;
-// the popup adds the history and top processes while it is open.
+// `Summary()`, plus the per-thread load for CPU (and per core, for bars per core) and the
+// sparklines where the view draws them; the popup adds the history and top processes while
+// it is open.
 import QtQuick
 import org.kde.plasma.workspace.dbus as DBus
 
@@ -25,6 +26,9 @@ Item {
     property var sparkUp: []
     // Per-thread load, for CPU.
     property var threads: []
+    // Per-core load, for CPU, while the view draws a bar per core.
+    property bool wantCores: false
+    property var cores: []
     // Popup only.
     property var history: []
     // [{ name, value }], busiest first, for the metric (not for network).
@@ -93,6 +97,10 @@ Item {
         }
         if (metric === "cpu") {
             call("PerThreadLoad", null, v => root.threads = v, () => root.threads = []);
+            if (wantCores) {
+                // A collector older than 0.2 doesn't have it: the view falls back to threads.
+                call("PerCoreLoad", null, v => root.cores = v, () => root.cores = []);
+            }
         }
         if (!detailed) {
             return;

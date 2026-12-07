@@ -8,9 +8,29 @@
     <entry name="metric" type="String">
       <default>cpu</default>
     </entry>
-    <!-- Draw the CPU series in the system accent color instead of Kounter's blue. -->
+    <!-- kounter (the metric's own color), accent (Plasma's) or custom (customColor). Empty
+         until first set: then followAccent, from version 0.1, decides. -->
+    <entry name="colorMode" type="String">
+      <default></default>
+    </entry>
+    <entry name="customColor" type="String">
+      <default></default>
+    </entry>
+    <!-- 0.1's "Draw the CPU in the system accent color"; read only while colorMode is empty. -->
     <entry name="followAccent" type="Bool">
       <default>false</default>
+    </entry>
+    <!-- CPU: threads (a bar each), cores (a bar per physical core) or total (one bar). -->
+    <entry name="cpuBars" type="String">
+      <default>threads</default>
+    </entry>
+    <!-- The second bar beside memory (swap), GPU (video memory) and network (upload). -->
+    <entry name="secondBar" type="Bool">
+      <default>true</default>
+    </entry>
+    <!-- GPU: the load bar counts the video encoder when it is busier than the 3D load. -->
+    <entry name="countEncoder" type="Bool">
+      <default>true</default>
     </entry>
   </group>
 </kcfg>

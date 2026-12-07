@@ -19,12 +19,15 @@ PlasmoidItem {
         detailed: root.expanded
         // The panel view draws lines only on vertical panels.
         wantSpark: Plasmoid.formFactor === PlasmaCore.Types.Vertical
+        wantCores: root.metric === "cpu" && Plasmoid.configuration.cpuBars === "cores"
     }
     MetricInfo {
         id: metricInfo
         collector: poller
         metric: root.metric
-        followAccent: Plasmoid.configuration.followAccent
+        colorMode: Plasmoid.configuration.colorMode || (Plasmoid.configuration.followAccent && root.metric === "cpu" ? "accent" : "kounter")
+        customColor: Plasmoid.configuration.customColor
+        countEncoder: Plasmoid.configuration.countEncoder
         textColor: Kirigami.Theme.textColor
         accentColor: Kirigami.Theme.highlightColor
     }
@@ -38,6 +41,8 @@ PlasmoidItem {
         info: metricInfo
         collector: poller
         vertical: Plasmoid.formFactor === PlasmaCore.Types.Vertical
+        cpuBars: Plasmoid.configuration.cpuBars
+        secondBar: Plasmoid.configuration.secondBar
 
         MouseArea {
             anchors.fill: parent

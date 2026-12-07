@@ -1,13 +1,18 @@
 // What one metric shows: its names, color, current value and the line under the popup title.
 import QtQuick
 import "Format.js" as Format
+import "Colors.js" as Colors
 
 QtObject {
     id: root
 
     required property var collector
     property string metric: "cpu"
-    property bool followAccent: false
+    // kounter (the metric's own color), accent or custom.
+    property string colorMode: "kounter"
+    property string customColor: ""
+    // GPU: count the video encoder in the load.
+    property bool countEncoder: true
     // The theme's text and accent colors. Kirigami's theme follows the color scheme only on
     // visual items, so the widget passes them in.
     property color textColor: "#E9EBEE"
@@ -21,19 +26,14 @@ QtObject {
     readonly property string title: ({ cpu: i18n("CPU"), memory: i18n("Memory"), gpu: i18n("GPU"), network: i18n("Network") })[metric] || ""
     readonly property string shortLabel: ({ cpu: i18nc("short for CPU, in a panel", "CPU"), memory: i18nc("short for memory, in a panel", "MEM"), gpu: i18nc("short for GPU, in a panel", "GPU"), network: i18nc("short for network, in a panel", "NET") })[metric] || ""
 
-    // Kounter's series colors, as in the app's theme. Memory's light grey would vanish on a light panel,
-    // so it follows the theme's text color instead.
     readonly property color color: {
-        switch (metric) {
-        case "cpu":
-            return followAccent ? accentColor : "#5CC8FF";
-        case "memory":
-            return textColor;
-        case "gpu":
-            return "#FFA94D";
-        default:
-            return "#9BDCFF";
+        if (colorMode === "accent") {
+            return accentColor;
         }
+        if (colorMode === "custom" && customColor !== "") {
+            return customColor;
+        }
+        return Colors.metricColor(metric, textColor);
     }
 
     // Past these, the panel view turns red: the only time it raises its voice.
@@ -82,7 +82,7 @@ QtObject {
         case "memory":
             return s.mem_total ? s.mem_used / s.mem_total : 0;
         case "gpu":
-            return Math.max(s.gpu || 0, s.gpu_encoder || 0) / 100;
+            return Math.max(s.gpu || 0, countEncoder ? s.gpu_encoder || 0 : 0) / 100;
         default:
             return 0;
         }
