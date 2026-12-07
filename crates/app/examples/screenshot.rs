@@ -8,7 +8,7 @@
 //! busiest process (or firefox, in the made-up readings) selected and expanded.
 
 use gpui::{AppContext as _, HeadlessAppContext, px, size};
-use kounter::client::{self, Data, Detail, Processes, Series, Status, Summary, Want};
+use kounter::client::{self, Data, Detail, Gpu, Processes, Series, Status, Summary, Want};
 use kounter::ui::Page;
 use kounter_proto::{KounterProxy, ProcessInfo};
 use std::sync::Arc;
@@ -146,11 +146,25 @@ fn sample_data() -> Data {
             collector_cpu: 0.3,
             collector_rss: 9 * MIB,
             history_seconds: 3600,
+            gpu: Some(Gpu {
+                load: 38.0,
+                name: "NVIDIA GeForce RTX 4070 Ti SUPER".to_owned(),
+                source: "NVML".to_owned(),
+                encoder: Some(0.0),
+                mem_used: Some(6_650 * MIB),
+                mem_total: Some(16_376 * MIB),
+                temp: Some(54.0),
+                power: Some(142.0),
+                power_limit: Some(285.0),
+                clock_mhz: Some(2610.0),
+                fan: Some(38.0),
+            }),
         }),
         cpu: wave(3600, 24.0, 18.0, 0.0),
         mem: wave(3600, 40.0, 1.0, 3.0),
         net_down: wave(3600, 9_000_000.0, 5_000_000.0, 7.0),
         net_up: wave(3600, 700_000.0, 300_000.0, 11.0),
+        gpu: wave(3600, 36.0, 14.0, 17.0),
         threads: threads.to_vec(),
         processes: vec![
             proc(
@@ -186,13 +200,25 @@ fn sample_data() -> Data {
             proc("baloo_file", 1903, 1500, 0.1, 52 * MIB, 400_000.0, 2),
             proc("systemd", 1500, 1, 0.0, 12 * MIB, 0.0, 1),
             proc("systemd", 1, 0, 0.0, 14 * MIB, -1.0, 1),
-        ],
+        ]
+        .into_iter()
+        .map(|mut p| {
+            p.gpu = match p.name.as_str() {
+                "engine-editor" => 31.0,
+                "GPU Process" => 4.0,
+                "kwin_wayland" => 2.0,
+                "plasmashell" | "firefox" | "zed" => 0.0,
+                _ => -1.0,
+            };
+            p
+        })
+        .collect(),
         detail: Some(Detail {
             pid: 3120,
             ppid: 1500,
             parent_name: Some("systemd".to_owned()),
             uid: 1000,
-            user: "kaf".to_owned(),
+            user: "alex".to_owned(),
             name: "firefox".to_owned(),
             cmdline: "/usr/lib64/firefox/firefox --name firefox".to_owned(),
             app: "org.mozilla.firefox".to_owned(),
@@ -207,6 +233,8 @@ fn sample_data() -> Data {
             pss: Some(2900 * MIB),
             read: Some(200_000.0),
             write: Some(41_000.0),
+            gpu: Some(0.0),
+            gpu_memory: Some(310 * MIB),
         }),
         detail_pid: Some(3120),
     }

@@ -4,7 +4,7 @@ mod processes;
 
 use crate::client::{self, Data, Processes, Status, Summary, Want};
 use crate::format;
-use crate::graph::Graph;
+use crate::graph::{self, Graph};
 use crate::theme::*;
 use futures_util::StreamExt as _;
 use futures_util::future::{Either, select};
@@ -571,7 +571,11 @@ impl Kounter {
             Page::Processes => s.processes.map(|n| n.to_string()).unwrap_or_default(),
             Page::Cpu => format!("{:.0}%", s.cpu),
             Page::Memory => format!("{:.0}%", s.mem_percent()),
-            Page::Gpu | Page::Disks => DASH.to_owned(),
+            Page::Gpu => s
+                .gpu
+                .as_ref()
+                .map_or(DASH.to_owned(), |g| format!("{:.0}%", g.load)),
+            Page::Disks => DASH.to_owned(),
             Page::Network => s.net_down.map(format::rate).unwrap_or_default(),
             Page::Sensors => s.cpu_temp.map(|t| format!("{t:.0}°")).unwrap_or_default(),
         }
@@ -780,13 +784,25 @@ impl Kounter {
             graph: Some((Graph::new(hsla(TEXT_2)).fill(0.12), d.mem.last(spark))),
             empty: "",
         };
+        let g = s.and_then(|s| s.gpu.as_ref());
         let gpu = Stat {
             label: "GPU",
-            note: String::new(),
-            value: DASH.to_owned(),
-            unit: String::new(),
-            graph: None,
-            empty: "No GPU readings yet",
+            note: g
+                .and_then(|g| g.temp)
+                .map(|t| format!("{t:.0} °C"))
+                .unwrap_or_default(),
+            value: g.map_or(DASH.to_owned(), |g| format!("{:.0}", g.load)),
+            unit: if g.is_some() {
+                "%".to_owned()
+            } else {
+                String::new()
+            },
+            graph: g.map(|_| (Graph::new(hsla(ACCENT_GPU)).fill(0.12), d.gpu.last(spark))),
+            empty: if s.is_some() {
+                "No GPU the collector can read"
+            } else {
+                ""
+            },
         };
         let (down, down_unit) = s
             .and_then(|s| s.net_down)
@@ -829,7 +845,7 @@ impl Kounter {
                     .flex()
                     .gap(GAP)
                     .child(self.cpu_card(cx))
-                    .child(gpu_card()),
+                    .child(gpu_card(s.and_then(|s| s.gpu.as_ref()), &d.gpu)),
             )
             .child(self.top_processes(cx))
     }
@@ -1074,8 +1090,8 @@ fn heat_grid(loads: &[f64]) -> impl IntoElement {
         }))
 }
 
-fn gpu_card() -> impl IntoElement {
-    card()
+fn gpu_card(g: Option<&client::Gpu>, history: &client::Series) -> impl IntoElement {
+    let card = card()
         .flex_grow(1.)
         .flex_shrink(1.)
         .flex_basis(px(0.))
@@ -1083,16 +1099,150 @@ fn gpu_card() -> impl IntoElement {
         .flex()
         .flex_col()
         .gap(px(14.))
-        .p(px(16.))
-        .child(card_title("GPU", "Not read yet"))
-        .child(
+        .p(px(16.));
+    let Some(g) = g else {
+        return card.child(card_title("GPU", "Not available")).child(
             div()
                 .flex_1()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(label("GPU readings come in a later version")),
-        )
+                .child(label(
+                    "No GPU the collector can read (NVIDIA cards only, for now)",
+                )),
+        );
+    };
+    let vram = match (g.mem_used, g.mem_total) {
+        (Some(used), Some(total)) if total > 0 => Some((used, total)),
+        _ => None,
+    };
+    let row = |name: &'static str, value: String| {
+        div()
+            .flex()
+            .justify_between()
+            .text_size(px(13.))
+            .child(div().text_color(hsla(MUTED)).child(name))
+            .child(mono().child(value))
+    };
+    let tile = |name: &'static str, value: Option<String>| {
+        div()
+            .bg(hsla(BG))
+            .border_1()
+            .border_color(hsla(INSET_LINE))
+            .rounded(CONTROL_RADIUS)
+            .px(px(12.))
+            .py(px(10.))
+            .min_w_0()
+            .flex_1()
+            .child(label(name).text_size(px(11.)))
+            .child(
+                mono()
+                    .mt(px(2.))
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .child(value.unwrap_or_else(|| DASH.to_owned())),
+            )
+    };
+    let power = g.power.map(|p| match g.power_limit {
+        Some(limit) => format!("{p:.0} / {limit:.0} W"),
+        None => format!("{p:.0} W"),
+    });
+    card.child(card_title(
+        "GPU",
+        format!("{} · {}", format::gpu_model(&g.name), g.source),
+    ))
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(18.))
+            .child(
+                div()
+                    .relative()
+                    .size(px(104.))
+                    .flex_none()
+                    .child(graph::ring(
+                        (g.load / 100.0) as f32,
+                        9.0,
+                        hsla(ACCENT_GPU),
+                        hsla(TRACK),
+                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                mono()
+                                    .text_size(px(24.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("{:.0}%", g.load)),
+                            )
+                            .child(label("load").text_size(px(11.))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(row(
+                        "VRAM",
+                        vram.map_or(DASH.to_owned(), |(used, total)| {
+                            format!("{} / {}", format::gib(used), format::bytes(total))
+                        }),
+                    ))
+                    .child(
+                        div().h(px(6.)).rounded(px(3.)).bg(hsla(TRACK)).child(
+                            div()
+                                .h_full()
+                                .rounded(px(3.))
+                                .bg(hsla(ACCENT_GPU))
+                                .w(relative(vram.map_or(0.0, |(used, total)| {
+                                    (used as f64 / total as f64).clamp(0.0, 1.0) as f32
+                                }))),
+                        ),
+                    )
+                    .child(row(
+                        "Encoder",
+                        g.encoder.map_or(DASH.to_owned(), |e| format!("{e:.0}%")),
+                    )),
+            ),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(tile("Temperature", g.temp.map(|t| format!("{t:.0} °C"))))
+                    .child(tile("Power", power)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(tile(
+                        "Core clock",
+                        g.clock_mhz.map(|c| format!("{c:.0} MHz")),
+                    ))
+                    .child(tile("Fan", g.fan.map(|f| format!("{f:.0}%")))),
+            ),
+    )
+    .child(
+        div()
+            .h(px(40.))
+            .child(Graph::new(hsla(ACCENT_GPU)).render(history.last(60), 60)),
+    )
 }
 
 /// A process-table row; cells take their widths from [`cell`].

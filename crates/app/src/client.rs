@@ -34,6 +34,24 @@ pub struct Summary {
     pub collector_cpu: f64,
     pub collector_rss: u64,
     pub history_seconds: u32,
+    /// `None` when the collector has no GPU it can read.
+    pub gpu: Option<Gpu>,
+}
+
+/// The GPU's readings from `Summary()`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Gpu {
+    pub load: f64,
+    pub name: String,
+    pub source: String,
+    pub encoder: Option<f64>,
+    pub mem_used: Option<u64>,
+    pub mem_total: Option<u64>,
+    pub temp: Option<f64>,
+    pub power: Option<f64>,
+    pub power_limit: Option<f64>,
+    pub clock_mhz: Option<f64>,
+    pub fan: Option<f64>,
 }
 
 impl Summary {
@@ -41,6 +59,11 @@ impl Summary {
         let f64 = |k| m.get(k).and_then(|v| v.downcast_ref::<f64>().ok());
         let u64 = |k| m.get(k).and_then(|v| v.downcast_ref::<u64>().ok());
         let u32 = |k| m.get(k).and_then(|v| v.downcast_ref::<u32>().ok());
+        let string = |k| {
+            m.get(k)
+                .and_then(|v| v.downcast_ref::<String>().ok())
+                .unwrap_or_default()
+        };
         Self {
             seq: u64(summary::SEQ).unwrap_or(0),
             tick_ms: u32(summary::TICK_MS).unwrap_or(1000),
@@ -64,6 +87,19 @@ impl Summary {
             collector_cpu: f64(summary::COLLECTOR_CPU).unwrap_or(0.0),
             collector_rss: u64(summary::COLLECTOR_RSS).unwrap_or(0),
             history_seconds: u32(summary::HISTORY_SECONDS).unwrap_or(0),
+            gpu: f64(summary::GPU).map(|load| Gpu {
+                load,
+                name: string(summary::GPU_NAME),
+                source: string(summary::GPU_SOURCE),
+                encoder: f64(summary::GPU_ENCODER),
+                mem_used: u64(summary::GPU_MEM_USED),
+                mem_total: u64(summary::GPU_MEM_TOTAL),
+                temp: f64(summary::GPU_TEMP),
+                power: f64(summary::GPU_POWER),
+                power_limit: f64(summary::GPU_POWER_LIMIT),
+                clock_mhz: f64(summary::GPU_CLOCK_MHZ),
+                fan: f64(summary::GPU_FAN),
+            }),
         }
     }
 
@@ -138,6 +174,8 @@ pub struct Data {
     pub mem: Series,
     pub net_down: Series,
     pub net_up: Series,
+    /// GPU load; stays empty without a GPU.
+    pub gpu: Series,
     pub threads: Vec<f64>,
     /// The processes the current page asked for, by CPU use.
     pub processes: Vec<ProcessInfo>,
@@ -170,6 +208,9 @@ pub struct Detail {
     pub pss: Option<u64>,
     pub read: Option<f64>,
     pub write: Option<f64>,
+    /// GPU load, percent; `None` when the process doesn't have the GPU open.
+    pub gpu: Option<f64>,
+    pub gpu_memory: Option<u64>,
 }
 
 impl Detail {
@@ -235,6 +276,10 @@ impl Detail {
             pss: m.get(detail::PSS).and_then(|v| v.downcast_ref().ok()),
             read: m.get(detail::READ).and_then(|v| v.downcast_ref().ok()),
             write: m.get(detail::WRITE).and_then(|v| v.downcast_ref().ok()),
+            gpu: m.get(detail::GPU).and_then(|v| v.downcast_ref().ok()),
+            gpu_memory: m
+                .get(detail::GPU_MEMORY)
+                .and_then(|v| v.downcast_ref().ok()),
         }
     }
 
@@ -269,7 +314,7 @@ pub enum Processes {
 #[derive(Debug)]
 pub struct Update {
     summary: Summary,
-    history: Option<[Vec<f64>; 4]>,
+    history: Option<[Vec<f64>; 5]>,
     threads: Vec<f64>,
     processes: Option<Vec<ProcessInfo>>,
     /// The process asked about, and its details unless it is gone.
@@ -291,6 +336,11 @@ pub async fn fetch(proxy: KounterProxy<'static>, want: Want) -> zbus::Result<Upd
             proxy.history(metric::MEMORY, secs).await?,
             proxy.history(metric::NET_DOWN, secs).await?,
             proxy.history(metric::NET_UP, secs).await?,
+            if summary.gpu.is_some() {
+                proxy.history(metric::GPU, secs).await?
+            } else {
+                Vec::new()
+            },
         ])
     } else {
         None
@@ -340,16 +390,20 @@ impl Data {
 
     pub fn apply(&mut self, u: Update) {
         let s = &u.summary;
-        if let Some([cpu, mem, down, up]) = &u.history {
+        if let Some([cpu, mem, down, up, gpu]) = &u.history {
             self.cpu.replace(cpu);
             self.mem.replace(mem);
             self.net_down.replace(down);
             self.net_up.replace(up);
+            self.gpu.replace(gpu);
         } else if self.last_seq() != Some(s.seq) {
             self.cpu.push(s.cpu);
             self.mem.push(s.mem_percent());
             self.net_down.push(s.net_down.unwrap_or(0.0));
             self.net_up.push(s.net_up.unwrap_or(0.0));
+            if let Some(gpu) = &s.gpu {
+                self.gpu.push(gpu.load);
+            }
         }
         self.threads = u.threads;
         if let Some(processes) = u.processes {
@@ -374,7 +428,7 @@ mod tests {
                 cpu,
                 ..Summary::default()
             },
-            history: history.map(|h| [h.clone(), h.clone(), h.clone(), h]),
+            history: history.map(|h| [h.clone(), h.clone(), h.clone(), h.clone(), h]),
             threads: vec![cpu],
             processes: None,
             detail: None,

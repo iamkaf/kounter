@@ -147,6 +147,54 @@ impl Graph {
     }
 }
 
+/// A ring gauge: a full circle in `track`, and an arc in `color` clockwise from the top for
+/// `frac` (0 to 1) of the way round. Fills its parent; the ring fits the smaller side.
+pub fn ring(frac: f32, width: f32, color: Hsla, track: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _: &mut App| {
+            let stroke = |w: f32| {
+                PathBuilder::stroke(px(w)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: w,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..StrokeOptions::default()
+                }))
+            };
+            let side = f32::from(bounds.size.width.min(bounds.size.height));
+            let radius = (side - width) / 2.0;
+            let center = bounds.center();
+            let at = |turn: f32| {
+                let a = turn * std::f32::consts::TAU;
+                point(
+                    center.x + px(radius * a.sin()),
+                    center.y - px(radius * a.cos()),
+                )
+            };
+            let arc = |to: f32| {
+                let mut path = stroke(width);
+                // About one segment per 3 px of arc keeps the curve smooth.
+                let steps = ((to * radius * std::f32::consts::TAU / 3.0).ceil() as usize).max(2);
+                path.move_to(at(0.0));
+                for i in 1..=steps {
+                    path.line_to(at(to * i as f32 / steps as f32));
+                }
+                path.build()
+            };
+            if let Ok(path) = arc(1.0) {
+                window.paint_path(path, track);
+            }
+            let frac = frac.clamp(0.0, 1.0);
+            if frac > 0.0
+                && let Ok(path) = arc(frac)
+            {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size_full()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

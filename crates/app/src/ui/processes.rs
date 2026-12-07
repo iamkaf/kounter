@@ -364,7 +364,8 @@ impl TableDelegate for ProcessTable {
             Col::Pid => p.pid.to_string(),
             Col::Cpu => format::percent(p.cpu),
             Col::Memory => format::bytes(p.memory),
-            Col::Gpu => format!("{:.0}", p.gpu),
+            Col::Gpu if p.gpu < 0.0 => String::new(),
+            Col::Gpu => format!("{:.0}%", p.gpu),
             Col::Disk => format::rate(p.disk),
             Col::Threads => p.threads.to_string(),
         }
@@ -378,7 +379,7 @@ impl TableDelegate for ProcessTable {
         let text = if !self.loaded {
             "Waiting for the collector…"
         } else if self.opts.gpu_only {
-            "No process is using the GPU. (GPU readings arrive in a later version.)"
+            "No process has the GPU open, or there is no GPU the collector can read."
         } else if self.opts.view == View::Apps {
             "No desktop applications are running."
         } else {
@@ -702,7 +703,7 @@ impl Kounter {
         };
         let own = d.uid == self.uid;
         let unreadable = || DASH.to_owned();
-        let tiles = [
+        let mut tiles = vec![
             tile(
                 if d.pss.is_some() {
                     "Memory (PSS)"
@@ -723,6 +724,13 @@ impl Kounter {
             ),
             tile("Nice", d.nice.to_string()),
         ];
+        if let Some(gpu) = d.gpu {
+            tiles.push(tile("GPU", format!("{gpu:.0}%")));
+            tiles.push(tile(
+                "Video memory",
+                d.gpu_memory.map(format::bytes).unwrap_or_else(unreadable),
+            ));
+        }
         let slots = self
             .data
             .summary

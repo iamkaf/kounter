@@ -25,6 +25,10 @@ pub mod metric {
     pub const NET_DOWN: &str = "net_down";
     /// Bytes per second sent, all physical network interfaces together.
     pub const NET_UP: &str = "net_up";
+    /// GPU load, percent. Unknown metric on a machine without a readable GPU.
+    pub const GPU: &str = "gpu";
+    /// Video memory in use as a share of the installed amount.
+    pub const GPU_MEMORY: &str = "gpu_mem";
 }
 
 /// Keys of the `Summary()` dictionary. A key is missing when the value is unavailable on this
@@ -61,6 +65,29 @@ pub mod summary {
     pub const NET_DOWN: &str = "net_down";
     /// `d`: bytes per second sent; see [`NET_DOWN`].
     pub const NET_UP: &str = "net_up";
+    /// `d`: GPU load (3D or compute), percent. The `gpu_*` keys are present only when the
+    /// collector found a GPU it can read (NVIDIA, through NVML, for now).
+    pub const GPU: &str = "gpu";
+    /// `s`: the GPU's model name.
+    pub const GPU_NAME: &str = "gpu_name";
+    /// `s`: how the GPU is read (`NVML`).
+    pub const GPU_SOURCE: &str = "gpu_source";
+    /// `d`: video encoder load, percent.
+    pub const GPU_ENCODER: &str = "gpu_encoder";
+    /// `t`: bytes of video memory in use.
+    pub const GPU_MEM_USED: &str = "gpu_mem_used";
+    /// `t`: bytes of video memory installed.
+    pub const GPU_MEM_TOTAL: &str = "gpu_mem_total";
+    /// `d`: °C.
+    pub const GPU_TEMP: &str = "gpu_temp";
+    /// `d`: watts.
+    pub const GPU_POWER: &str = "gpu_power";
+    /// `d`: the power limit in effect, watts.
+    pub const GPU_POWER_LIMIT: &str = "gpu_power_limit";
+    /// `d`: graphics clock, MHz.
+    pub const GPU_CLOCK_MHZ: &str = "gpu_clock_mhz";
+    /// `d`: fan speed, percent of its maximum (the fastest fan, if there are several).
+    pub const GPU_FAN: &str = "gpu_fan";
     /// `u`: number of processes. Present only while some client is calling `Processes()` or
     /// `ProcessDetail()`, since only then does the collector scan them.
     pub const PROCESSES: &str = "processes";
@@ -87,7 +114,8 @@ pub struct ProcessInfo {
     pub cpu: f64,
     /// Private resident memory (resident − shared), bytes.
     pub memory: u64,
-    /// GPU utilization, percent; negative when unknown.
+    /// Share of the GPU's time this process kept it busy, percent; negative when the process
+    /// doesn't have the GPU open (or there is no GPU the collector can read).
     pub gpu: f64,
     /// Disk read + write, bytes per second; negative when unreadable (another user's process).
     pub disk: f64,
@@ -132,6 +160,10 @@ pub mod detail {
     pub const CPU_HISTORY: &str = "cpu_history";
     /// `t`: private resident memory, bytes (as in `Processes()`).
     pub const MEMORY: &str = "memory";
+    /// `d`: GPU load, percent. Missing when the process doesn't have the GPU open.
+    pub const GPU: &str = "gpu";
+    /// `t`: bytes of video memory, when the driver reports it.
+    pub const GPU_MEMORY: &str = "gpu_memory";
     /// `t`: proportional set size, bytes, from `smaps_rollup`.
     pub const PSS: &str = "pss";
     /// `d`: bytes per second read from storage.

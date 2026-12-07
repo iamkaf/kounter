@@ -1,4 +1,5 @@
 use crate::files::{ProcDir, SysFile, pread_all, read_into};
+use crate::gpu::{self, Gpu, ProcUse, Reading};
 use crate::history::Ring;
 use crate::parse::{self, CpuTimes, MemInfo};
 use kounter_proto::{ProcessInfo, detail, metric, sort, summary};
@@ -125,6 +126,12 @@ pub struct Collector {
     net_down: f64,
     net_up: f64,
 
+    /// `None` without a GPU we can read.
+    gpu: Option<Box<dyn Gpu>>,
+    gpu_now: Reading,
+    /// Processes with the GPU open, as of the last process scan.
+    gpu_procs: HashMap<u32, ProcUse>,
+
     /// The collector's own `/proc/self/stat`, and what it said last tick.
     self_stat: Option<SysFile>,
     self_ticks: Option<u64>,
@@ -150,6 +157,8 @@ pub struct Collector {
     hist_swap: Ring,
     hist_net_down: Ring,
     hist_net_up: Ring,
+    hist_gpu: Ring,
+    hist_gpu_mem: Ring,
 
     /// Scratch space reused for every per-process path and file read.
     path: String,
@@ -205,6 +214,9 @@ impl Collector {
             net_ifs: Vec::new(),
             net_down: 0.0,
             net_up: 0.0,
+            gpu: gpu::open(),
+            gpu_now: Reading::default(),
+            gpu_procs: HashMap::new(),
             self_stat: SysFile::open("/proc/self/stat").ok(),
             self_ticks: None,
             self_cpu: 0.0,
@@ -224,6 +236,8 @@ impl Collector {
             hist_swap: Ring::new(capacity),
             hist_net_down: Ring::new(capacity),
             hist_net_up: Ring::new(capacity),
+            hist_gpu: Ring::new(capacity),
+            hist_gpu_mem: Ring::new(capacity),
             path: String::with_capacity(64),
             buf,
         }
@@ -244,6 +258,9 @@ impl Collector {
         self.sample_memory();
         self.sample_sensors();
         self.sample_network(dt);
+        if let Some(gpu) = &mut self.gpu {
+            self.gpu_now = gpu.read();
+        }
         self.sample_self(dt);
         if self.wants_processes(now) {
             self.scan_processes(now);
@@ -251,6 +268,7 @@ impl Collector {
             // Nobody has asked for a while: let go of the open files and the memory.
             self.procs = HashMap::new();
             self.watched = HashMap::new();
+            self.gpu_procs = HashMap::new();
         }
         // The first sample has nothing to take a difference from, so its loads mean nothing.
         if dt.is_some() {
@@ -385,6 +403,9 @@ impl Collector {
             && dir.pids(&mut pids).is_err()
         {
             pids.clear();
+        }
+        if let Some(gpu) = &mut self.gpu {
+            gpu.processes(&mut self.gpu_procs);
         }
         let (mut processes, mut threads) = (0, 0);
         let uptime = uptime_secs();
@@ -578,6 +599,11 @@ impl Collector {
             .push(percent(self.mem.swap_used(), self.mem.swap_total));
         self.hist_net_down.push(self.net_down);
         self.hist_net_up.push(self.net_up);
+        if self.gpu.is_some() {
+            self.hist_gpu.push(self.gpu_now.load);
+            let (used, total) = self.gpu_now.memory.unwrap_or_default();
+            self.hist_gpu_mem.push(percent(used, total));
+        }
     }
 
     fn ring(&self, name: &str) -> Option<&Ring> {
@@ -587,6 +613,8 @@ impl Collector {
             metric::SWAP => Some(&self.hist_swap),
             metric::NET_DOWN => Some(&self.hist_net_down),
             metric::NET_UP => Some(&self.hist_net_up),
+            metric::GPU if self.gpu.is_some() => Some(&self.hist_gpu),
+            metric::GPU_MEMORY if self.gpu.is_some() => Some(&self.hist_gpu_mem),
             _ => {
                 let index: usize = name.strip_prefix(metric::CPU_THREAD_PREFIX)?.parse().ok()?;
                 self.hist_threads.get(index)
@@ -642,6 +670,27 @@ impl Collector {
             put(summary::NET_DOWN, self.net_down.into());
             put(summary::NET_UP, self.net_up.into());
         }
+        if let Some(gpu) = &self.gpu {
+            let r = &self.gpu_now;
+            put(summary::GPU, r.load.into());
+            put(summary::GPU_NAME, Str::from(gpu.name().to_owned()).into());
+            put(summary::GPU_SOURCE, Str::from(gpu.source()).into());
+            let mut opt = |k: &str, v: Option<f64>| {
+                if let Some(v) = v {
+                    put(k, v.into());
+                }
+            };
+            opt(summary::GPU_ENCODER, r.encoder);
+            opt(summary::GPU_TEMP, r.temp);
+            opt(summary::GPU_POWER, r.power);
+            opt(summary::GPU_POWER_LIMIT, r.power_limit);
+            opt(summary::GPU_CLOCK_MHZ, r.clock);
+            opt(summary::GPU_FAN, r.fan);
+            if let Some((used, total)) = r.memory {
+                put(summary::GPU_MEM_USED, used.into());
+                put(summary::GPU_MEM_TOTAL, total.into());
+            }
+        }
         if self.last_proc_scan.is_some() {
             put(summary::PROCESSES, self.process_count.into());
             put(summary::THREADS, self.thread_count.into());
@@ -681,8 +730,11 @@ impl Collector {
             sort::MEMORY => rows.sort_by(|a, b| b.1.memory.cmp(&a.1.memory).then(a.0.cmp(b.0))),
             sort::DISK => rows.sort_by(|a, b| desc(a.1.disk(), b.1.disk()).then(a.0.cmp(b.0))),
             sort::THREADS => rows.sort_by(|a, b| b.1.threads.cmp(&a.1.threads).then(a.0.cmp(b.0))),
-            // Nothing measures GPU use yet, so every process ties.
-            sort::GPU | sort::PID => rows.sort_by_key(|r| *r.0),
+            sort::GPU => {
+                let gpu = |pid: &u32| self.gpu_procs.get(pid).map_or(-1.0, |u| u.load);
+                rows.sort_by(|a, b| desc(gpu(a.0), gpu(b.0)).then(a.0.cmp(b.0)))
+            }
+            sort::PID => rows.sort_by_key(|r| *r.0),
             sort::NAME => {
                 rows.sort_by(|a, b| cmp_ignore_case(&a.1.name, &b.1.name).then(a.0.cmp(b.0)))
             }
@@ -701,7 +753,7 @@ impl Collector {
                 state: p.state,
                 cpu: p.cpu,
                 memory: p.memory,
-                gpu: -1.0,
+                gpu: self.gpu_procs.get(&pid).map_or(-1.0, |u| u.load),
                 disk: p.disk(),
                 threads: p.threads,
                 app: p.app.clone(),
@@ -749,6 +801,12 @@ impl Collector {
         put(detail::THREADS, p.threads.into());
         put(detail::CPU, p.cpu.into());
         put(detail::MEMORY, p.memory.into());
+        if let Some(u) = self.gpu_procs.get(&pid) {
+            put(detail::GPU, u.load.into());
+            if let Some(m) = u.memory {
+                put(detail::GPU_MEMORY, m.into());
+            }
+        }
         if let Some(boot) = self.boot_time {
             let started = boot + (p.start_time as f64 / self.clk_tck) as u64;
             put(detail::START_TIME, started.into());
@@ -789,8 +847,12 @@ impl Collector {
 
     /// For `--dump`: a short description of each sensor that was found.
     pub fn describe(&self) -> String {
+        let gpu = match &self.gpu {
+            Some(g) => format!("{} via {}", g.name(), g.source()),
+            None => "none readable".to_owned(),
+        };
         format!(
-            "cpu: {} threads, model {:?}, cpufreq files {}, temperature sensor {}",
+            "cpu: {} threads, model {:?}, cpufreq files {}, temperature sensor {}\ngpu: {gpu}",
             self.thread_load.len(),
             self.cpu_model.as_deref().unwrap_or("unknown"),
             self.freq.len(),
@@ -1059,6 +1121,12 @@ mod tests {
         assert!(c.processes(sort::CPU, "", 3).unwrap().len() <= 3);
         let s = c.summary();
         assert!(s.contains_key(summary::MEM_TOTAL));
+        // With a readable GPU, its keys and history are there; without one, neither is.
+        let has_gpu = c.gpu.is_some();
+        assert_eq!(s.contains_key(summary::GPU), has_gpu);
+        assert_eq!(s.contains_key(summary::GPU_NAME), has_gpu);
+        assert_eq!(c.history(metric::GPU, 60).is_some(), has_gpu);
+        assert!(c.processes(sort::GPU, "", 5).is_ok());
 
         // Detail of our own process: everything readable, and a history that grows per scan.
         let d = c.process_detail(me).unwrap();

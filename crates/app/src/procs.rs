@@ -98,7 +98,7 @@ impl Default for Sort {
 pub struct Options {
     pub view: View,
     pub sort: Sort,
-    /// Only processes using the GPU.
+    /// Only processes that have the GPU open.
     pub gpu_only: bool,
     /// Only processes owned by `uid`.
     pub mine_only: bool,
@@ -128,7 +128,7 @@ fn is_manager(p: &ProcessInfo) -> bool {
 pub fn rows(procs: &[ProcessInfo], opts: &Options) -> Vec<Row> {
     let shown: Vec<&ProcessInfo> = procs
         .iter()
-        .filter(|p| !opts.gpu_only || p.gpu > 0.0)
+        .filter(|p| !opts.gpu_only || p.gpu >= 0.0)
         .filter(|p| !opts.mine_only || p.uid == opts.uid)
         .filter(|p| opts.view != View::Apps || !p.app.is_empty())
         .collect();
@@ -368,6 +368,10 @@ mod tests {
         let mut o = opts(View::Flat);
         o.gpu_only = true;
         assert!(rows(&machine(), &o).is_empty());
+        // An idle process with the GPU open still counts.
+        let mut procs = machine();
+        procs[4].gpu = 0.0;
+        assert_eq!(pids(&rows(&procs, &o)), vec![20]);
     }
 
     #[test]

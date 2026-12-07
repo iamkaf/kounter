@@ -186,8 +186,8 @@ fn dump(tick: Duration) {
 
     let shown = 15;
     println!(
-        "{:>8} {:>8} {:>6} {:>6} {:>10} {:>10} {:>4}  name",
-        "pid", "ppid", "state", "cpu%", "memory", "disk/s", "thr"
+        "{:>8} {:>8} {:>6} {:>6} {:>10} {:>10} {:>5} {:>4}  name",
+        "pid", "ppid", "state", "cpu%", "memory", "disk/s", "gpu%", "thr"
     );
     let rows = c.processes(sort::CPU, "", shown).unwrap_or_default();
     for p in rows {
@@ -196,14 +196,20 @@ fn dump(tick: Duration) {
         } else {
             bytes(p.disk as u64)
         };
+        let gpu = if p.gpu < 0.0 {
+            "—".to_owned()
+        } else {
+            format!("{:.0}", p.gpu)
+        };
         println!(
-            "{:>8} {:>8} {:>6} {:>6.1} {:>10} {:>10} {:>4}  {}",
+            "{:>8} {:>8} {:>6} {:>6.1} {:>10} {:>10} {:>5} {:>4}  {}",
             p.pid,
             p.ppid,
             p.state as char,
             p.cpu,
             bytes(p.memory),
             disk,
+            gpu,
             p.threads,
             p.name
         );

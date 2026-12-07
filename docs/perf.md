@@ -164,3 +164,32 @@ window, the pointer off the table so rows update, 30 s.
   read when the collector first sees the process and again on every scan for its first five
   seconds, since a launcher moves a new app into its scope just after starting it.
 - Mission Center comparison with `pidstat` is still to do: neither is installed here.
+
+## M3: GPU (2026-12-07)
+
+NVIDIA through NVML (`nvml-wrapper`, which loads `libnvidia-ml.so` at run time; without the
+driver the collector carries on without GPU keys). Driver 615.71.09, RTX 4070 Ti SUPER.
+
+| What | Budget | Measured |
+|---|---|---|
+| Collector, widgets only (system metrics and GPU every tick, no process scan) | under 0.5% of a core | 0.069% (0.69 ms per sample; 0.018% before NVML) |
+| Collector, app open (process scan with per-process GPU use) | under 0.5% at ~500 processes | 0.71% at ~630 processes (`--measure 20`) |
+| Collector RSS | under 20 MB | **about 30 MB: over budget.** 4–5 MB is Kounter; `nvmlInit` itself allocates about 20 MB of anonymous memory and maps `libcuda` (4.7 MB resident) |
+| App and collector, Processes screen open, real window (`window-test.py --measure`) | app under 1% | app 0.67%, collector 0.73% at ~640 processes |
+
+- The RSS overrun is all NVML's: RSS goes from 2.4 MB to 27.9 MB across the `nvmlInit()` call
+  alone, before any device is touched, and `NVML_INIT_FLAG_NO_ATTACH` doesn't change it (it
+  also hides the device). Reading an NVIDIA card's load, clocks and power has no other
+  interface without root (`/sys/class/drm` has none of it for the proprietary driver), and
+  the GPU history must be kept all the time, so NVML stays loaded. A collector without an
+  NVIDIA card stays at about 5 MB.
+- Per call, timed live: utilization, temperature, power, clocks and the encoder take 0.3–0.9 µs
+  each, memory 81 µs, the fan **520 µs**. The fan changes slowly, so it is read every fifth
+  tick; that took the widgets-only cost from 0.156% to 0.069%.
+- Per-process use: the graphics and compute process lists (0.2 ms together) give the processes
+  that have the card open and their video memory; `nvmlDeviceGetProcessUtilization` (1.1 ms)
+  gives SM load samples since the last call, averaged per process. Both run only during
+  process scans, i.e. while the app asks for processes.
+- Checked against `nvidia-smi pmon` during a short NVENC encode: the collector gave ffmpeg 2%
+  (pmon: SM 1%, encoder 49%), and the card's encoder load as 50%. The GPU column is SM (3D
+  and compute) load, like the card's "load"; encoder load shows on the card only.

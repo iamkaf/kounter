@@ -150,9 +150,42 @@ pub fn cpu_model(name: &str) -> String {
     }
 }
 
+/// A GPU model name without the vendor's boilerplate: `NVIDIA GeForce RTX 4070 Ti SUPER`
+/// becomes `RTX 4070 Ti Super`.
+pub fn gpu_model(name: &str) -> String {
+    let words: Vec<String> = name
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "NVIDIA" | "GeForce" | "AMD" | "Intel(R)" | "Intel"))
+        .map(|w| match w {
+            "SUPER" => "Super".to_owned(),
+            _ => w.to_owned(),
+        })
+        .collect();
+    if words.is_empty() {
+        name.trim().to_owned()
+    } else {
+        words.join(" ")
+    }
+}
+
+/// Gibibytes with one decimal, without the unit: `6.2`.
+pub fn gib(n: u64) -> String {
+    format!("{:.1}", n as f64 / (1u64 << 30) as f64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_names() {
+        assert_eq!(
+            gpu_model("NVIDIA GeForce RTX 4070 Ti SUPER"),
+            "RTX 4070 Ti Super"
+        );
+        assert_eq!(gpu_model("NVIDIA RTX A4000"), "RTX A4000");
+        assert_eq!(gib(6_657_199_308), "6.2");
+    }
 
     #[test]
     fn memory() {
