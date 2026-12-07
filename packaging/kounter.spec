@@ -7,6 +7,10 @@
 
 # Cargo builds the binaries; there is no separate debug info package.
 %global debug_package %{nil}
+# Plasma caches compiled QML by file path and modification time. rpmbuild would set every
+# file's time to the changelog date, so two releases on one day would look the same to that
+# cache and an upgrade would keep running the old panel widget.
+%global clamp_mtime_to_source_date_epoch 0
 
 Name:           kounter
 Version:        0.1.1
