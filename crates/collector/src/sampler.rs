@@ -121,6 +121,9 @@ pub struct Collector {
 
     cpu: f64,
     thread_load: Vec<f64>,
+    /// The hardware threads of each physical core, in order of their first thread; looked up
+    /// in `/sys` whenever the number of threads changes.
+    cores: Vec<Vec<usize>>,
     freq_avg_mhz: Option<f64>,
     freq_max_mhz: Option<f64>,
     temp_c: Option<f64>,
@@ -214,6 +217,7 @@ impl Collector {
             seq: 0,
             cpu: 0.0,
             thread_load: Vec::new(),
+            cores: Vec::new(),
             freq_avg_mhz: None,
             freq_max_mhz: None,
             temp_c: None,
@@ -338,6 +342,9 @@ impl Collector {
             return;
         }
         self.cpu = self.total.load_since(&self.prev_total);
+        if self.thread_load.len() != self.threads.len() {
+            self.cores = core_groups(self.threads.len());
+        }
         self.thread_load.resize(self.threads.len(), 0.0);
         for (i, load) in self.thread_load.iter_mut().enumerate() {
             let prev = self.prev_threads.get(i).copied().unwrap_or_default();
@@ -689,6 +696,20 @@ impl Collector {
 
     pub fn thread_load(&self) -> &[f64] {
         &self.thread_load
+    }
+
+    /// Latest load of each physical core: the average of its threads.
+    pub fn core_load(&self) -> Vec<f64> {
+        self.cores
+            .iter()
+            .map(|threads| {
+                let loads: Vec<f64> = threads
+                    .iter()
+                    .filter_map(|&t| self.thread_load.get(t).copied())
+                    .collect();
+                loads.iter().sum::<f64>() / loads.len().max(1) as f64
+            })
+            .collect()
     }
 
     pub fn summary(&self) -> HashMap<String, OwnedVariant> {
@@ -1102,9 +1123,61 @@ fn open_cpu_temp() -> Option<SysFile> {
     SysFile::open(found?.1).ok()
 }
 
+/// Which of `threads` hardware threads share a physical core, from each one's
+/// `core_cpus_list` (`thread_siblings_list` on kernels before 5.7). On x86 a core's two
+/// threads are usually numbered N and N + cores, not side by side. A thread whose list can't
+/// be read counts as a core of its own.
+fn core_groups(threads: usize) -> Vec<Vec<usize>> {
+    let siblings = |t: usize| {
+        let dir = format!("/sys/devices/system/cpu/cpu{t}/topology");
+        ["core_cpus_list", "thread_siblings_list"]
+            .iter()
+            .find_map(|f| std::fs::read(format!("{dir}/{f}")).ok())
+            .and_then(|buf| parse::cpu_list(&buf))
+    };
+    group_cores(threads, siblings)
+}
+
+fn group_cores(threads: usize, siblings: impl Fn(usize) -> Option<Vec<usize>>) -> Vec<Vec<usize>> {
+    // Each thread joins the core named by the lowest thread it shares a core with.
+    let mut group_of = vec![usize::MAX; threads];
+    let mut cores: Vec<Vec<usize>> = Vec::new();
+    for t in 0..threads {
+        let first = siblings(t)
+            .and_then(|s| s.into_iter().filter(|&s| s < threads).min())
+            .filter(|&f| f <= t)
+            .unwrap_or(t);
+        if group_of[first] == usize::MAX {
+            group_of[first] = cores.len();
+            cores.push(Vec::new());
+        }
+        group_of[t] = group_of[first];
+        cores[group_of[t]].push(t);
+    }
+    cores
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_threads_by_core() {
+        // Two cores of two threads, numbered N and N + 2, then an E-core of its own.
+        let siblings = |t| match t {
+            0 | 2 => Some(vec![0, 2]),
+            1 | 3 => Some(vec![1, 3]),
+            4 => Some(vec![4]),
+            _ => None,
+        };
+        assert_eq!(
+            group_cores(5, siblings),
+            vec![vec![0, 2], vec![1, 3], vec![4]]
+        );
+        // Unreadable, or naming threads that aren't there: each thread on its own.
+        assert_eq!(group_cores(2, |_| None), vec![vec![0], vec![1]]);
+        assert_eq!(group_cores(2, |_| Some(vec![7])), vec![vec![0], vec![1]]);
+    }
 
     #[test]
     fn names() {

@@ -213,6 +213,10 @@ pub trait Kounter {
     /// Latest load of each hardware thread, percent.
     async fn per_thread_load(&self) -> zbus::Result<Vec<f64>>;
 
+    /// Latest load of each physical core, percent: the average of its threads. Cores are in
+    /// the order of their first thread.
+    async fn per_core_load(&self) -> zbus::Result<Vec<f64>>;
+
     /// Processes matching `filter` (case-insensitive, name or command line; empty matches all),
     /// sorted by `sort` (see [`sort`]), at most `limit` of them (0 for all).
     ///

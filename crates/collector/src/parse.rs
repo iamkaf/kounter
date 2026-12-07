@@ -353,6 +353,24 @@ pub fn net_dev(buf: &[u8]) -> impl Iterator<Item = (&[u8], u64, u64)> {
     })
 }
 
+/// A list of CPU numbers as `/sys` writes them: `0,12`, `0-3`, `0-3,8-11`.
+pub fn cpu_list(buf: &[u8]) -> Option<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in std::str::from_utf8(buf).ok()?.trim().split(',') {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (a, b): (usize, usize) = (a.parse().ok()?, b.parse().ok()?);
+                if b < a || b - a > 4096 {
+                    return None;
+                }
+                cpus.extend(a..=b);
+            }
+            None => cpus.push(part.parse().ok()?),
+        }
+    }
+    Some(cpus)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +384,17 @@ mod tests {
     const PID_STATM: &[u8] = include_bytes!("../tests/fixtures/pid_statm");
     const PID_IO: &[u8] = include_bytes!("../tests/fixtures/pid_io");
     const NET_DEV: &[u8] = include_bytes!("../tests/fixtures/net_dev");
+    const CORE_CPUS_LIST: &[u8] = include_bytes!("../tests/fixtures/core_cpus_list");
+
+    #[test]
+    fn cpu_lists() {
+        assert_eq!(cpu_list(CORE_CPUS_LIST), Some(vec![0, 12]));
+        assert_eq!(cpu_list(b"0-3,8-9\n"), Some(vec![0, 1, 2, 3, 8, 9]));
+        assert_eq!(cpu_list(b"7"), Some(vec![7]));
+        assert_eq!(cpu_list(b""), None);
+        assert_eq!(cpu_list(b"3-1"), None);
+        assert_eq!(cpu_list(b"0,x"), None);
+    }
 
     #[test]
     fn boot_time_from_proc_stat() {

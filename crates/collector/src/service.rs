@@ -48,6 +48,10 @@ impl Service {
         self.lock().thread_load().to_vec()
     }
 
+    fn per_core_load(&self) -> Vec<f64> {
+        self.lock().core_load()
+    }
+
     fn processes(&self, sort: &str, filter: &str, limit: u32) -> fdo::Result<Vec<ProcessInfo>> {
         self.lock()
             .processes(sort, filter, limit)
