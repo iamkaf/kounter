@@ -15,7 +15,8 @@ Rectangle {
         anchors.bottom: parent.bottom
         width: parent.width
         // Never quite empty, so an idle meter still shows where it is.
-        height: Math.max(1, parent.height * Math.min(Math.max(root.value, 0), 1))
+        // Whole pixels: the renderer snaps the top, so a fractional height would move the bottom.
+        height: Math.max(1, Math.round(parent.height * Math.min(Math.max(root.value, 0), 1)))
         radius: root.radius
         color: root.fill
         Behavior on height {
