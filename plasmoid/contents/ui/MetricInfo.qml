@@ -36,6 +36,30 @@ QtObject {
         }
     }
 
+    // Past these, the panel view turns red: the only time it raises its voice.
+    readonly property bool alarm: {
+        if (!available) {
+            return false;
+        }
+        switch (metric) {
+        case "cpu":
+            return (s.cpu || 0) >= 90;
+        case "memory":
+            return fraction >= 0.9;
+        case "gpu":
+            return (s.gpu_temp || 0) >= 85;
+        default:
+            return false;
+        }
+    }
+    readonly property color alarmColor: "#FF6B6B"
+    // The color the panel view draws in now.
+    readonly property color liveColor: alarm ? alarmColor : color
+
+    // Memory: share of swap in use, 0 when there is no swap.
+    readonly property real swapFraction: available && s.swap_total ? s.swap_used / s.swap_total : 0
+    readonly property bool hasSwap: available && (s.swap_total || 0) > 0
+
     // 0 to 1, for bars and rings; network has none.
     readonly property real fraction: {
         if (!available) {

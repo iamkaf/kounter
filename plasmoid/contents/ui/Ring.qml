@@ -11,6 +11,13 @@ Shape {
     property color track: Qt.alpha(color, 0.2)
     property real lineWidth: Math.max(2, width / 6)
 
+    Behavior on value {
+        NumberAnimation { duration: 250; easing.type: Easing.OutCubic }
+    }
+    Behavior on color {
+        ColorAnimation { duration: 250 }
+    }
+
     preferredRendererType: Shape.CurveRenderer
     readonly property real radius: (Math.min(width, height) - lineWidth) / 2
 

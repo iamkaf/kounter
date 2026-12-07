@@ -82,6 +82,8 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/*.desktop
 
 %changelog
 * Mon Dec 07 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.1.1-1
+- Panel widget: redrawn to be read from across the room: a bar per CPU thread, rings for
+  memory and GPU, and network mirrored around a midline; red only past a threshold.
 - Panel widget: keep a fixed width as the numbers change, so it doesn't shift the panel.
 
 * Mon Dec 07 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.1.0-1

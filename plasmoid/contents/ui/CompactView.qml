@@ -1,10 +1,14 @@
 pragma ComponentBehavior: Bound
 
-// The widget on the panel. What it shows depends on the panel's thickness:
-//   under 32 px: a dot and the number
-//   under 44 px: a small graph (CPU, network), bar (memory) or ring (GPU), and the number
-//   44 px and up: a label over the number, and a filled graph of the last minute
-// On a vertical panel it stacks: graph, bar or ring, then the number, then a small label.
+// The widget on the panel, made to be read from across the room. On a horizontal panel it
+// fills the panel's height with one shape per metric:
+//   CPU: a bar per thread, filled to its load
+//   memory: a ring with the percentage inside, and swap as a thin inner ring
+//   GPU: a ring with the percentage inside
+//   network: download rising above a midline, upload hanging below it
+// Everything is drawn in the metric's own color, and turns red only past a threshold (see
+// MetricInfo.alarm). Under 24 px it falls back to a dot and the number. On a vertical panel it
+// stacks: graph, bar or ring, then the number, then a small label.
 import QtQuick
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
@@ -18,7 +22,7 @@ Item {
     // The panel's thickness, in pixels.
     property real thickness: vertical ? width : height
 
-    readonly property string size: thickness < 32 ? "small" : thickness < 44 ? "medium" : "large"
+    readonly property string size: thickness < 24 ? "small" : "glance"
     readonly property string metric: info.metric
 
     readonly property font numberFont: Qt.font({
@@ -34,14 +38,14 @@ Item {
         features: { "tnum": 1 },
     })
 
-    implicitWidth: vertical ? thickness : row.implicitWidth + Kirigami.Units.smallSpacing * 2
+    implicitWidth: vertical ? thickness : (glance.visible ? glance.implicitWidth : row.implicitWidth) + Kirigami.Units.smallSpacing * 2
     implicitHeight: vertical ? column.implicitHeight + Kirigami.Units.smallSpacing * 2 : thickness
     Layout.preferredWidth: implicitWidth
     Layout.minimumWidth: vertical ? 0 : implicitWidth
     Layout.preferredHeight: implicitHeight
     Layout.minimumHeight: vertical ? implicitHeight : 0
 
-    // The small graph, bar or ring of the middle size.
+    // The small graph, bar or ring of a vertical panel.
     component Mini: Item {
         id: mini
         property real length: 44
@@ -141,53 +145,105 @@ Item {
         }
     }
 
+    // Thin panels: a dot in the metric's color, and the number.
     RowLayout {
         id: row
-        visible: !root.vertical
+        visible: !root.vertical && root.size === "small"
         anchors.centerIn: parent
         spacing: Kirigami.Units.smallSpacing * 2
 
         Rectangle {
-            visible: root.size === "small"
             Layout.alignment: Qt.AlignVCenter
             implicitWidth: 6
             implicitHeight: 6
             radius: 3
-            color: root.info.color
+            color: root.info.liveColor
         }
-        Mini {
-            visible: root.size === "medium"
+        Value {
             Layout.alignment: Qt.AlignVCenter
         }
-        ColumnLayout {
-            Layout.alignment: Qt.AlignVCenter
-            spacing: 0
-            Text {
-                // Network's two lines fill the panel already.
-                visible: root.size === "large" && root.metric !== "network"
-                text: root.info.shortLabel
-                font: root.smallFont
-                color: Kirigami.Theme.textColor
-                opacity: 0.65
+    }
+
+    // Everything else on a horizontal panel: one shape the panel's height. Its width depends
+    // only on the panel and the machine, never on the numbers, so the panel doesn't shift.
+    Item {
+        id: glance
+        visible: !root.vertical && root.size === "glance"
+        anchors.centerIn: parent
+        readonly property real h: Math.max(root.thickness - 4, 1)
+        readonly property real gaugeLine: Math.max(3, Math.round(h * 0.14))
+        implicitHeight: h
+        implicitWidth: {
+            switch (root.metric) {
+            case "cpu":
+                return bars.implicitWidth;
+            case "network":
+                return mirror.width;
+            default:
+                return h;
             }
-            Value {}
         }
-        // A Shape takes its implicit size from its path, which follows its size: inside a
-        // layout that never settles. Size a plain Item instead and fill it.
+
+        ThreadBars {
+            id: bars
+            visible: root.metric === "cpu"
+            anchors.verticalCenter: parent.verticalCenter
+            // Until the first per-thread reply, empty bars as many as the machine has threads.
+            values: root.collector.threads.length > 0 ? root.collector.threads : new Array(root.info.s.cpu_threads || 0).fill(0)
+            color: root.info.liveColor
+            track: Qt.alpha(Kirigami.Theme.textColor, 0.12)
+            barHeight: glance.h
+            barWidth: Math.max(2, Math.round(glance.h * 0.1))
+        }
+
         Item {
-            visible: root.size === "large"
-            Layout.alignment: Qt.AlignVCenter
-            implicitWidth: Math.round(root.thickness * 1.5)
-            implicitHeight: Math.round(root.thickness * 0.5)
-            Sparkline {
+            visible: root.metric === "memory" || root.metric === "gpu"
+            width: glance.h
+            height: glance.h
+
+            Ring {
                 anchors.fill: parent
-                values: root.collector.spark
-                color: root.info.color
-                filled: true
-                max: root.metric === "network" ? 0 : 100
-                minMax: 16000
-                slots: root.collector.sparkPoints
+                value: root.info.fraction
+                color: root.info.liveColor
+                track: Qt.alpha(Kirigami.Theme.textColor, 0.12)
+                lineWidth: glance.gaugeLine
             }
+            Ring {
+                id: swapRing
+                visible: root.metric === "memory" && root.info.hasSwap
+                anchors.centerIn: parent
+                width: glance.h - glance.gaugeLine * 2 - 3
+                height: width
+                value: root.info.swapFraction
+                color: Qt.alpha(root.info.liveColor, 0.6)
+                track: Qt.alpha(Kirigami.Theme.textColor, 0.08)
+                lineWidth: Math.max(1.5, Math.round(glance.h * 0.05))
+            }
+            Text {
+                anchors.centerIn: parent
+                // The space inside the rings.
+                width: (swapRing.visible ? swapRing.width - swapRing.lineWidth * 2 : glance.h - glance.gaugeLine * 2) - 2
+                horizontalAlignment: Text.AlignHCenter
+                fontSizeMode: Text.HorizontalFit
+                minimumPixelSize: 6
+                font.family: root.numberFont.family
+                font.weight: Font.DemiBold
+                font.features: { "tnum": 1 }
+                font.pixelSize: Math.max(8, Math.round(glance.h * 0.3))
+                text: root.info.value
+                color: Kirigami.Theme.textColor
+            }
+        }
+
+        Mirror {
+            id: mirror
+            visible: root.metric === "network"
+            width: Math.round(glance.h * 2.4)
+            height: glance.h
+            down: root.collector.spark
+            up: root.collector.sparkUp
+            color: root.info.liveColor
+            slots: root.collector.sparkPoints
         }
     }
 

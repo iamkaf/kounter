@@ -24,9 +24,11 @@ while it watches.
 - **The app.** An overview with live graphs, a per-thread heat grid and a GPU card, and a
   Processes screen with tree, flat and apps views, filters, a details pane, and suspend,
   priority and end-process actions. Built with [GPUI](https://www.gpui.rs/).
-- **Panel widgets.** One widget per metric (CPU, memory, GPU or network) that adapts to the
-  panel's size, with a popup showing a minute of history, the per-thread grid and the
-  busiest processes. Pure QML.
+- **Panel widgets you can read from across the room.** One widget per metric, the panel's
+  full height: a bar per CPU thread, rings for memory (with swap inside) and the GPU, and
+  network as download above a midline and upload below it. Each stays in its own color and
+  turns red only past a threshold. Click one for a minute of history, the per-thread grid
+  and the busiest processes. Pure QML.
 - **Tray icons.** `kounter-tray` puts CPU, memory and GPU load in the system tray, for
   desktops without Plasma's panel.
 - **NVIDIA GPUs** through NVML: load, video memory, encoder, temperature, power, clock, fan,

@@ -1,6 +1,6 @@
-// Polls the Kounter collector over the session bus once per collector tick. Only `Summary()`
-// and one or two `Sparkline()` calls while the widget sits on the panel; the popup adds the
-// history, per-thread load and top processes while it is open.
+// Polls the Kounter collector over the session bus once per collector tick. On the panel only
+// `Summary()`, plus the per-thread load for CPU and the sparklines where the view draws them;
+// the popup adds the history and top processes while it is open.
 import QtQuick
 import org.kde.plasma.workspace.dbus as DBus
 
@@ -11,6 +11,8 @@ Item {
     property string metric: "cpu"
     // The popup is open: also fetch what it shows.
     property bool detailed: false
+    // The panel view draws the last minute as a line (vertical panels, and network).
+    property bool wantSpark: true
 
     // A reply came from the collector at the last poll.
     property bool running: false
@@ -21,9 +23,10 @@ Item {
     property var spark: []
     // Network only: upload, with `spark` the download.
     property var sparkUp: []
+    // Per-thread load, for CPU.
+    property var threads: []
     // Popup only.
     property var history: []
-    property var threads: []
     // [{ name, value }], busiest first, for the metric (not for network).
     property var topProcesses: []
 
@@ -81,18 +84,20 @@ Item {
             root.running = false;
             root.summary = {};
         });
-        const points = new DBus.uint32(sparkPoints);
-        call("Sparkline", [new DBus.string(sparkMetric), points], v => root.spark = v, () => root.spark = []);
-        if (metric === "network") {
-            call("Sparkline", [new DBus.string("net_up"), points], v => root.sparkUp = v, () => root.sparkUp = []);
+        if (wantSpark) {
+            const points = new DBus.uint32(sparkPoints);
+            call("Sparkline", [new DBus.string(sparkMetric), points], v => root.spark = v, () => root.spark = []);
+            if (metric === "network") {
+                call("Sparkline", [new DBus.string("net_up"), points], v => root.sparkUp = v, () => root.sparkUp = []);
+            }
+        }
+        if (metric === "cpu") {
+            call("PerThreadLoad", null, v => root.threads = v, () => root.threads = []);
         }
         if (!detailed) {
             return;
         }
         call("History", [new DBus.string(sparkMetric), new DBus.uint32(60)], v => root.history = v, () => root.history = []);
-        if (metric === "cpu") {
-            call("PerThreadLoad", null, v => root.threads = v);
-        }
         if (sortKey !== "") {
             // Fields of a process row, in order: pid, ppid, uid, name, state, cpu, memory,
             // gpu, disk, threads, app.
