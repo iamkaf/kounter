@@ -29,6 +29,8 @@ impl Kounter {
         let page = stat.page;
         card()
             .id(SharedString::from(format!("stat {}", page.label())))
+            .role(gpui::Role::Button)
+            .aria_label(page.label())
             .debug_selector(move || format!("stat {}", page.label()))
             .flex_1()
             .flex_basis(px(0.))

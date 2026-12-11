@@ -466,6 +466,9 @@ fn chip(id: &'static str, text: &'static str, on: bool) -> Stateful<Div> {
 pub(super) fn chip_frame(id: &'static str, text: &'static str, on: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(text)
+        .aria_toggled(on.into())
         .debug_selector(move || format!("chip {text}"))
         .h(px(30.))
         .px(px(12.))
@@ -505,6 +508,7 @@ fn styled_button(
 ) -> Stateful<Div> {
     let id: SharedString = id.into();
     let selector = format!("button {id}");
+    let text = text.into();
     let (bg, line, fg, hover) = if danger {
         (DANGER_BG, DANGER_LINE, DANGER_TEXT, 0x4A2328)
     } else {
@@ -512,6 +516,8 @@ fn styled_button(
     };
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(text.clone())
         .debug_selector(move || selector.clone())
         .h(px(32.))
         .px(px(12.))
@@ -526,7 +532,7 @@ fn styled_button(
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .hover(move |s| s.bg(hsla(hover)))
-        .child(text.into())
+        .child(text)
 }
 
 fn tile(name: &'static str, value: String) -> Div {

@@ -730,6 +730,9 @@ impl Kounter {
         let active = page == self.page;
         let item = div()
             .id(page.label())
+            .role(gpui::Role::Tab)
+            .aria_label(page.label())
+            .aria_selected(active)
             .debug_selector(|| format!("nav {}", page.label()))
             .flex()
             .items_center()
@@ -843,6 +846,9 @@ impl Kounter {
             let active = r == self.range;
             div()
                 .id(r.label())
+                .role(gpui::Role::RadioButton)
+                .aria_label(r.label())
+                .aria_toggled(active.into())
                 .debug_selector(|| format!("range {}", r.label()))
                 .px(px(10.))
                 .py(px(5.))
@@ -978,6 +984,8 @@ impl Kounter {
                     .child(
                         div()
                             .id(SharedString::from(format!("all-processes {title}")))
+                            .role(gpui::Role::Button)
+                            .aria_label("Show all processes")
                             .debug_selector(|| "all processes".to_owned())
                             .flex()
                             .items_center()

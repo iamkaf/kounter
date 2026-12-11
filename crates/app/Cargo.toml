@@ -8,14 +8,12 @@ license.workspace = true
 
 [dependencies]
 kounter-proto = { path = "../proto" }
-# GPUI comes from the `gpui-pre` weekly snapshots of Zed's crates, the same ones gpui-component
-# is built against. Bump them together with gpui-component, and only after asking.
-gpui = { package = "gpui-pre", version = "=0.3.15" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
-gpui-component = "=0.12.0"
-# For the actions gpui-component binds keys to (its own re-export is private).
-gpui-base = "=0.12.0"
-gpui-kit-assets = "=0.12.0"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+# Published Kit 0.13.0 still uses gpui-pre. Pin all three to the same post-migration revision.
+gpui-component = { git = "https://github.com/longbridge/gpui-kit", rev = "5e6fdb4bd721185b574735f66b1cba4386707f07" }
+gpui-base = { git = "https://github.com/longbridge/gpui-kit", rev = "5e6fdb4bd721185b574735f66b1cba4386707f07" }
+gpui-kit-assets = { git = "https://github.com/longbridge/gpui-kit", rev = "5e6fdb4bd721185b574735f66b1cba4386707f07" }
 futures-channel = "0.3.34"
 futures-util = "0.3.34"
 libc = "0.2.191"

@@ -87,6 +87,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     cx.simulate_window_scale_factor_change(window.into(), 2.0);
     cx.run_until_parked();
+    // Time the UI thread alone, excluding renderer initialization and PNG encoding.
+    if kounter::timing().is_some() {
+        cx.update_window(window.into(), |_, window, cx| {
+            let mut draws = Vec::with_capacity(101);
+            for _ in 0..101 {
+                window.refresh();
+                let start = std::time::Instant::now();
+                window.draw(cx).clear(cx);
+                draws.push(start.elapsed());
+            }
+            draws.sort_unstable();
+            eprintln!("{page:?} median redraw: {:?}", draws[50]);
+        })?;
+    }
     let image = cx.capture_screenshot(window.into())?;
     image.save(&out)?;
     println!("wrote {out} ({}×{})", image.width(), image.height());

@@ -4,7 +4,7 @@ README.md describes the architecture; `docs/perf.md` has the performance budgets
 
 ## Rules
 
-- GPUI comes from the `gpui-pre` snapshots that gpui-component is built against. Bump them together, and only after asking. Commit `Cargo.lock`.
+- Use the official GPUI and gpui_platform releases supported by the pinned GPUI Kit revision. Bump them together, and only after asking. Commit `Cargo.lock`.
 - The collector is the only component that reads `/proc`, `/sys` or NVML. The app and the widgets get everything over D-Bus.
 - No `unwrap()`/`expect()` on runtime data in the collector: processes vanish mid-read all the time. Treat a missing `/proc/[pid]` file as "process exited".
 - Parsers get unit tests against fixture files copied from a real `/proc` (put them under `crates/collector/tests/fixtures/`).

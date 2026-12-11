@@ -86,7 +86,7 @@ pub fn report(what: &str) {
 
 pub fn run() {
     timing();
-    let mut activations = match instance::claim() {
+    let activations = match instance::claim() {
         Ok(instance::Claim::Shown) => return,
         Ok(instance::Claim::First(i)) => Some(i),
         // Without a session bus there is no collector either; open anyway and say so.
@@ -112,24 +112,25 @@ pub fn run() {
                 let view = cx.new(|cx| ui::Kounter::new(window, cx));
                 root(view, window, cx)
             });
-            report("window opened");
-            match opened {
-                Ok(handle) => {
-                    // Another copy started, or the panel widget asked: bring the window up.
-                    if let Some(mut instance) = activations.take() {
-                        cx.spawn(async move |cx| {
-                            while instance.activated().await {
-                                let _ = handle.update(cx, |_, window, _| window.activate_window());
-                            }
-                        })
-                        .detach();
+            // GPUI cancels a pending open when its task is dropped. Keep the bus name
+            // while it opens so a second launch can queue an activation.
+            cx.spawn(async move |cx| {
+                let handle = match opened.await {
+                    Ok(handle) => handle,
+                    Err(e) => {
+                        eprintln!("kounter: could not open a window: {e}");
+                        cx.update(|cx| cx.quit());
+                        return;
+                    }
+                };
+                report("window opened");
+                if let Some(mut instance) = activations {
+                    while instance.activated().await {
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
                     }
                 }
-                Err(e) => {
-                    eprintln!("kounter: could not open a window: {e}");
-                    cx.quit();
-                }
-            }
+            })
+            .detach();
         });
 }
 
