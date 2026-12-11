@@ -47,6 +47,8 @@ struct Proc {
     seen: u64,
     ppid: u32,
     uid: u32,
+    /// `comm` as the stat file gave it when `name` and `cmdline` were read.
+    comm: Box<[u8]>,
     name: String,
     cmdline: String,
     kernel_thread: bool,
@@ -626,8 +628,19 @@ impl Collector {
             }
         };
         let st = parse::pid_stat(&self.buf[..n])?;
-        let known = matches!(self.procs.get(&pid), Some(p) if p.start_time == st.start_time);
-        let comm = (!known).then(|| String::from_utf8_lossy(st.comm).into_owned());
+        let prev = self
+            .procs
+            .get(&pid)
+            .filter(|p| p.start_time == st.start_time);
+        let known = prev.is_some();
+        // `exec` keeps the PID and start time but changes `comm`; when `comm` changes, re-read
+        // what `exec` can change (prctl's PR_SET_NAME changes it too, and re-reading then does
+        // no harm). An exec into a program with the same `comm` goes unnoticed. Kernel threads
+        // never exec, though a kworker's `comm` changes with the work it does.
+        let comm = match prev {
+            Some(p) if p.kernel_thread || *p.comm == *st.comm => None,
+            _ => Some(Box::<[u8]>::from(st.comm)),
+        };
         let parse::PidStat {
             state,
             ppid,
@@ -640,9 +653,15 @@ impl Collector {
             ..
         } = st;
         if let Some(comm) = comm {
-            let kernel_thread = flags & parse::PF_KTHREAD != 0;
-            let proc = self.new_proc(pid, comm, start_time, kernel_thread)?;
-            self.procs.insert(pid, proc);
+            if !known {
+                let kernel_thread = flags & parse::PF_KTHREAD != 0;
+                self.procs.insert(pid, Proc::new(start_time, kernel_thread));
+            }
+            // A known process keeps its open files and its CPU and I/O baselines.
+            let p = self.procs.get_mut(&pid)?;
+            p.comm = comm;
+            // Gone meanwhile: left unseen, so the end of the scan drops it.
+            p.read_exec(pid, &mut self.path, &mut self.buf, self.euid)?;
         }
         let scale = dt
             .filter(|dt| !dt.is_zero())
@@ -708,55 +727,6 @@ impl Collector {
             Err(_) => {}
         }
         Some(threads)
-    }
-
-    /// First sight of a process: read what doesn't change over its life.
-    fn new_proc(
-        &mut self,
-        pid: u32,
-        comm: String,
-        start_time: u64,
-        kernel_thread: bool,
-    ) -> Option<Proc> {
-        self.path.clear();
-        let _ = write!(self.path, "/proc/{pid}");
-        let uid = std::fs::metadata(&self.path).ok()?.uid();
-        let cmdline = if kernel_thread {
-            String::new()
-        } else {
-            set_path(&mut self.path, pid, "cmdline");
-            match read_into(&self.path, &mut self.buf) {
-                Ok(()) => cmdline_string(&self.buf),
-                Err(_) => String::new(),
-            }
-        };
-        Some(Proc {
-            start_time,
-            seen: 0,
-            ppid: 0,
-            uid,
-            name: display_name(comm, &cmdline),
-            cmdline,
-            kernel_thread,
-            app: String::new(),
-            // Kernel threads aren't apps; anything else gets its cgroup read on this tick.
-            app_settled: kernel_thread,
-            state: b'?',
-            nice: 0,
-            threads: 0,
-            cpu_ticks: 0,
-            cpu: 0.0,
-            memory: 0,
-            rss: 0,
-            stat: None,
-            statm: None,
-            io: None,
-            io_bytes: None,
-            // Only our own processes' I/O counters are readable; don't knock on the others.
-            io_denied: kernel_thread || uid != self.euid,
-            read: 0.0,
-            write: 0.0,
-        })
     }
 
     fn record_history(&mut self) {
@@ -1161,6 +1131,70 @@ impl Collector {
 }
 
 impl Proc {
+    /// First sight of a process; [`Proc::read_exec`] fills in the rest.
+    fn new(start_time: u64, kernel_thread: bool) -> Self {
+        Proc {
+            start_time,
+            seen: 0,
+            ppid: 0,
+            uid: 0,
+            comm: Box::default(),
+            name: String::new(),
+            cmdline: String::new(),
+            kernel_thread,
+            app: String::new(),
+            // Kernel threads aren't apps; anything else gets its cgroup read on this tick.
+            app_settled: kernel_thread,
+            state: b'?',
+            nice: 0,
+            threads: 0,
+            cpu_ticks: 0,
+            cpu: 0.0,
+            memory: 0,
+            rss: 0,
+            stat: None,
+            statm: None,
+            io: None,
+            io_bytes: None,
+            io_denied: kernel_thread,
+            read: 0.0,
+            write: 0.0,
+        }
+    }
+
+    /// Read what `exec` can change: the owner (a setuid program changes it), the command line,
+    /// and from them and `comm` the name. `None` if the process has exited.
+    fn read_exec(
+        &mut self,
+        pid: u32,
+        path: &mut String,
+        buf: &mut Vec<u8>,
+        euid: u32,
+    ) -> Option<()> {
+        path.clear();
+        let _ = write!(path, "/proc/{pid}");
+        self.uid = std::fs::metadata(path.as_str()).ok()?.uid();
+        self.cmdline = if self.kernel_thread {
+            String::new()
+        } else {
+            set_path(path, pid, "cmdline");
+            match read_into(path, buf) {
+                Ok(()) => cmdline_string(buf),
+                Err(_) => String::new(),
+            }
+        };
+        let comm = String::from_utf8_lossy(&self.comm).into_owned();
+        self.name = display_name(comm, &self.cmdline);
+        // Midway through an exec the new `comm` is set before the new command line; a zombie
+        // has none at all. Forget `comm` so the next scan reads again.
+        if self.cmdline.is_empty() && !self.kernel_thread {
+            self.comm = Box::default();
+        }
+        // Only our own processes' I/O counters are readable; don't knock on the others.
+        self.io_denied = self.kernel_thread || self.uid != euid;
+        Some(())
+    }
+
     /// Read + write, bytes per second; negative when unreadable.
     fn disk(&self) -> f64 {
         if self.io_denied {
@@ -1720,6 +1754,57 @@ mod tests {
         assert_eq!(c.net_peak(), (52e6, NET_PEAK_FLOOR));
         c.sample();
         assert!(c.summary().contains_key(summary::NET_PEAK_DOWN));
+    }
+
+    #[test]
+    fn follows_exec() {
+        use std::process::{Child, Command, Stdio};
+        /// Kills and reaps the child however the test ends.
+        struct Reap(Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        // The shell waits on its stdin, so the first scan surely sees it before the exec.
+        let mut child = Reap(
+            Command::new("sh")
+                .args(["-c", "read x; exec sleep 5"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
+        let mut c = Collector::new(MIN_TICK);
+        c.scan_processes(Instant::now());
+        let p = &c.procs[&pid];
+        assert_eq!(
+            (p.name.as_str(), p.cmdline.as_str()),
+            ("sh", "sh -c read x; exec sleep 5")
+        );
+        let start_time = p.start_time;
+
+        drop(child.0.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            c.scan_processes(Instant::now());
+            let p = &c.procs[&pid];
+            // A scan midway through the exec may see the new name with no command line yet.
+            if p.cmdline == "sleep 5" {
+                assert_eq!(p.name, "sleep");
+                // Still the same process, not a new one under a reused PID.
+                assert_eq!(p.start_time, start_time);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "still {:?} / {:?} after the exec",
+                p.name,
+                p.cmdline
+            );
+        }
     }
 
     #[test]
