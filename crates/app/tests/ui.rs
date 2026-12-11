@@ -99,7 +99,7 @@ fn settings_choose_the_accent(cx: &mut TestAppContext) {
 // ---------------------------------------------------------------------------------------------
 // The Processes screen
 
-use kounter::client::Detail;
+use kounter::client::{Detail, Status};
 use kounter::ui::processes_pane::Pane;
 use kounter_proto::ProcessInfo;
 
@@ -197,6 +197,80 @@ fn rows_hold_still_under_the_pointer(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(rows(cx), vec![20, 10]);
     assert_eq!(cx.read(|cx| view.read(cx).selected_process(cx)), Some(20));
+}
+
+/// editor (10) → helper (11); shell (20).
+fn editor_and_shell() -> [ProcessInfo; 3] {
+    [
+        process(10, 1, "editor", 5.0),
+        process(11, 10, "helper", 4.0),
+        process(20, 1, "shell", 2.0),
+    ]
+}
+
+#[gpui::test]
+fn the_filter_shows_the_list_fetched_with_it(cx: &mut TestAppContext) {
+    let [editor, helper, shell] = editor_and_shell();
+    let all = vec![editor.clone(), helper.clone(), shell];
+    let (view, cx) = open_processes(cx, all.clone());
+    let rows = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).process_rows(cx));
+    assert_eq!(rows(cx), vec![10, 20]);
+
+    // Typing doesn't open up the unfiltered list.
+    cx.simulate_keystrokes("/");
+    cx.simulate_input("help");
+    assert_eq!(rows(cx), vec![10, 20]);
+
+    // The list for the filter opens up to show every match.
+    view.update(cx, |v, cx| v.show(vec![editor, helper], None, cx));
+    cx.run_until_parked();
+    assert_eq!(rows(cx), vec![10, 11]);
+
+    // A list fetched before the filter changed (a tick that was under way) is dropped.
+    view.update(cx, |v, cx| {
+        v.set_data(
+            Data {
+                status: Status::Running,
+                processes: all,
+                ..Data::default()
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(rows(cx), vec![10, 11]);
+}
+
+#[gpui::test]
+fn the_filter_replaces_rows_held_under_the_pointer(cx: &mut TestAppContext) {
+    let [editor, helper, shell] = editor_and_shell();
+    let (view, cx) = open_processes(cx, vec![editor.clone(), helper.clone(), shell.clone()]);
+    let rows = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).process_rows(cx));
+
+    // The pointer stays over the table (the click leaves it there), which holds its rows still.
+    click(cx, "process 20");
+    let mut busier = shell;
+    busier.cpu = 9.0;
+    view.update(cx, |v, cx| {
+        v.show(vec![editor.clone(), helper.clone(), busier], None, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(rows(cx), vec![10, 20]);
+
+    // The list for a new filter replaces them anyway, rather than showing shell as exited.
+    cx.simulate_keystrokes("/");
+    cx.simulate_input("help");
+    // GPUI ends hover on a key press until the mouse moves: move it, as a user would while
+    // the list for the new filter is on its way.
+    let over = cx
+        .debug_bounds("process 20")
+        .expect("row 20 drawn")
+        .center();
+    cx.simulate_mouse_move(over, None, Modifiers::none());
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.show(vec![editor, helper], None, cx));
+    cx.run_until_parked();
+    assert_eq!(rows(cx), vec![10, 11]);
 }
 
 #[gpui::test]

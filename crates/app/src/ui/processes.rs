@@ -29,6 +29,8 @@ const PANE_WIDTH: f32 = 328.;
 pub struct ProcessTable {
     /// The latest list, as the collector sent it.
     list: Vec<ProcessInfo>,
+    /// The filter `list` was fetched with.
+    filter: String,
     /// What each row shows. While the order is held, rows whose process exited keep their
     /// last values here, marked with state `X`.
     shown: HashMap<u32, ProcessInfo>,
@@ -47,6 +49,7 @@ impl ProcessTable {
     pub fn new(uid: u32) -> Self {
         Self {
             list: Vec::new(),
+            filter: String::new(),
             shown: HashMap::new(),
             rows: Vec::new(),
             opts: Options {
@@ -65,11 +68,19 @@ impl ProcessTable {
         }
     }
 
-    pub fn set_processes(&mut self, list: Vec<ProcessInfo>) {
+    /// Take a new list, fetched with `filter`.
+    pub fn set_processes(&mut self, list: Vec<ProcessInfo>, filter: &str) {
         self.loaded = true;
+        // A list for another filter replaces the rows: nothing to hold still or carry over.
+        let hold = self.hold && filter == self.filter;
+        if filter != self.filter {
+            self.filter = filter.to_owned();
+            // A filter shows every match, wherever it sits in the tree.
+            self.opts.expand_all = !filter.is_empty();
+        }
         let mut shown: HashMap<u32, ProcessInfo> =
             list.iter().map(|p| (p.pid, p.clone())).collect();
-        if self.hold {
+        if hold {
             for row in &self.rows {
                 if !shown.contains_key(&row.pid)
                     && let Some(mut gone) = self.shown.remove(&row.pid)
@@ -83,7 +94,7 @@ impl ProcessTable {
         self.shown = shown;
         self.list = list;
         // Holding still is for rows the pointer is over; with none yet, take the first list.
-        if !self.hold || self.rows.is_empty() {
+        if !hold || self.rows.is_empty() {
             self.relayout();
         }
     }
@@ -1003,4 +1014,84 @@ fn heading(name: String, subtitle: String) -> Div {
                 .text_color(hsla(MUTED))
                 .child(subtitle),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(pid: u32, ppid: u32, name: &str) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            ppid,
+            uid: 1000,
+            name: name.to_owned(),
+            state: b'S',
+            // Lower PIDs busier, so the order is fixed.
+            cpu: f64::from(100 - pid),
+            memory: 1 << 20,
+            gpu: -1.0,
+            disk: 0.0,
+            threads: 1,
+            app: String::new(),
+        }
+    }
+
+    /// editor (10) → helper (11); shell (20).
+    fn machine() -> Vec<ProcessInfo> {
+        vec![p(10, 1, "editor"), p(11, 10, "helper"), p(20, 1, "shell")]
+    }
+
+    fn pids(t: &ProcessTable) -> Vec<u32> {
+        t.rows.iter().map(|r| r.pid).collect()
+    }
+
+    fn exited(t: &ProcessTable) -> Vec<u32> {
+        let mut v: Vec<u32> = t
+            .shown
+            .values()
+            .filter(|p| p.state == b'X')
+            .map(|p| p.pid)
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn held_rows_give_way_to_a_list_for_a_new_filter() {
+        let mut t = ProcessTable::new(1000);
+        t.set_processes(machine(), "");
+        t.set_hold(true);
+        t.set_processes(vec![p(10, 1, "editor"), p(11, 10, "helper")], "e");
+        assert_eq!(pids(&t), vec![10, 11]);
+        assert!(exited(&t).is_empty());
+    }
+
+    #[test]
+    fn held_rows_keep_a_process_that_exits() {
+        let mut t = ProcessTable::new(1000);
+        t.set_processes(machine(), "");
+        t.set_hold(true);
+        t.set_processes(vec![p(10, 1, "editor"), p(11, 10, "helper")], "");
+        assert_eq!(pids(&t), vec![10, 20]);
+        assert_eq!(exited(&t), vec![20]);
+        // The pointer leaves: the exited row goes.
+        t.set_hold(false);
+        assert_eq!(pids(&t), vec![10]);
+        assert!(exited(&t).is_empty());
+    }
+
+    #[test]
+    fn a_filtered_list_shows_expanded() {
+        let mut t = ProcessTable::new(1000);
+        t.set_processes(machine(), "");
+        assert!(!t.opts.expand_all);
+        assert_eq!(pids(&t), vec![10, 20]);
+        t.set_processes(machine(), "e");
+        assert!(t.opts.expand_all);
+        assert_eq!(pids(&t), vec![10, 11, 20]);
+        t.set_processes(machine(), "");
+        assert!(!t.opts.expand_all);
+        assert_eq!(pids(&t), vec![10, 20]);
+    }
 }

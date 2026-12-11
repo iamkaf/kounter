@@ -9,7 +9,7 @@ use kounter_proto::{
     summary,
 };
 use std::collections::{HashMap, VecDeque};
-use zbus::OwnedVariant;
+use zbus::{OwnedVariant, fdo};
 
 /// The span of history kept: the most any graph shows.
 pub const HISTORY_SECS: u32 = 3600;
@@ -250,6 +250,8 @@ pub struct Data {
     pub thread_history_full: bool,
     /// The processes the current page asked for.
     pub processes: Vec<ProcessInfo>,
+    /// The filter `processes` was fetched with.
+    pub processes_filter: String,
     /// What the Disks, Network and Sensors pages show, as of the last tick they were open.
     pub disks: Vec<DiskInfo>,
     pub filesystems: Vec<FilesystemInfo>,
@@ -452,7 +454,8 @@ pub struct Update {
     history: Option<History>,
     threads: Vec<f64>,
     thread_history: Option<Vec<Vec<f64>>>,
-    processes: Option<Vec<ProcessInfo>>,
+    /// The processes asked for, and the filter they were asked with.
+    processes: Option<(Vec<ProcessInfo>, String)>,
     /// The process asked about, and its details unless it is gone.
     detail: Option<(u32, Option<Detail>)>,
     disks: Option<(Vec<DiskInfo>, Vec<FilesystemInfo>)>,
@@ -474,10 +477,18 @@ struct History {
     gpu_mem: Vec<f64>,
 }
 
-/// A reply from a method an older collector may not have: empty if it doesn't.
+/// A reply from a method, or about a metric, an older collector may not have: empty if it
+/// doesn't. It answers `UnknownMethod` for the one and `InvalidArgs` for the other.
 fn optional<T: Default>(reply: zbus::Result<T>) -> zbus::Result<T> {
     match reply {
-        Err(zbus::Error::MethodError(..)) | Err(zbus::Error::FDO(_)) => Ok(T::default()),
+        Err(zbus::Error::FDO(e))
+            if matches!(
+                *e,
+                fdo::Error::UnknownMethod(_) | fdo::Error::InvalidArgs(_)
+            ) =>
+        {
+            Ok(T::default())
+        }
         other => other,
     }
 }
@@ -556,7 +567,7 @@ async fn page_extras(
         }
         u.thread_history = Some(all);
     }
-    u.processes = match want.processes {
+    let list = match want.processes {
         Processes::None => None,
         Processes::Top(n, by) => Some(proxy.processes(by, &want.filter, n).await?),
         Processes::All => Some(
@@ -565,6 +576,7 @@ async fn page_extras(
                 .await?,
         ),
     };
+    u.processes = list.map(|list| (list, want.filter.clone()));
     if let Some(pid) = want.detail {
         u.detail = Some((pid, detail(proxy, pid).await?));
     }
@@ -588,10 +600,16 @@ pub const THREAD_HISTORY_SECS: u32 = 60;
 
 /// One process's details; `None` if it is gone.
 pub async fn detail(proxy: &KounterProxy<'static>, pid: u32) -> zbus::Result<Option<Detail>> {
-    match proxy.process_detail(pid).await {
+    detail_reply(proxy.process_detail(pid).await)
+}
+
+fn detail_reply(
+    reply: zbus::Result<HashMap<String, OwnedVariant>>,
+) -> zbus::Result<Option<Detail>> {
+    match reply {
         Ok(m) => Ok(Some(Detail::from_map(&m))),
-        // The only error the method returns is "no such process".
-        Err(zbus::Error::MethodError(..)) => Ok(None),
+        // The collector's answer for a process that is gone.
+        Err(zbus::Error::FDO(e)) if matches!(*e, fdo::Error::InvalidArgs(_)) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -621,8 +639,9 @@ impl Data {
         if let Some(all) = &u.thread_history {
             self.set_thread_history(all, tick);
         }
-        if let Some(processes) = u.processes {
+        if let Some((processes, filter)) = u.processes {
             self.processes = processes;
+            self.processes_filter = filter;
         }
         if let Some((pid, detail)) = u.detail {
             self.set_detail(pid, detail);
@@ -694,8 +713,9 @@ impl Data {
             }
         }
         self.threads = u.threads;
-        if let Some(processes) = u.processes {
+        if let Some((processes, filter)) = u.processes {
             self.processes = processes;
+            self.processes_filter = filter;
         }
         if let Some((pid, detail)) = u.detail {
             self.set_detail(pid, detail);
@@ -732,7 +752,7 @@ impl Data {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn update(seq: u64, cpu: f64, history: Option<Vec<f64>>) -> Update {
@@ -787,6 +807,55 @@ mod tests {
         assert_eq!(r.single("a").map(|s| s.last(5)), Some(vec![1.0, 2.0]));
         assert!(r.begin(5));
         assert!(r.single("a").is_none());
+    }
+
+    /// The error a reply named `name` turns into, converted the way zbus converts replies.
+    pub(crate) fn error_reply(name: &str) -> zbus::Error {
+        let call = zbus::Message::method_call("/", "Call")
+            .destination(":1.2")
+            .build(&())
+            .unwrap();
+        let reply = zbus::Message::error(&call.header(), name)
+            .build(&("why",))
+            .unwrap();
+        zbus::Error::from(reply)
+    }
+
+    #[test]
+    fn a_gone_process_has_no_details() {
+        let reply = detail_reply(Err(error_reply("org.freedesktop.DBus.Error.InvalidArgs")));
+        assert_eq!(reply.unwrap(), None);
+        for name in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NoReply",
+            "io.github.iamkaf.Kounter.Error",
+        ] {
+            assert!(detail_reply(Err(error_reply(name))).is_err(), "{name}");
+        }
+        let timeout = std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out");
+        assert!(detail_reply(Err(timeout.into())).is_err());
+    }
+
+    #[test]
+    fn only_what_an_older_collector_lacks_reads_as_empty() {
+        for name in [
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.InvalidArgs",
+        ] {
+            let reply: zbus::Result<Vec<u32>> = optional(Err(error_reply(name)));
+            assert_eq!(reply.unwrap(), Vec::<u32>::new(), "{name}");
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NoReply",
+            "io.github.iamkaf.Kounter.Error",
+        ] {
+            assert!(
+                optional::<Vec<u32>>(Err(error_reply(name))).is_err(),
+                "{name}"
+            );
+        }
+        assert_eq!(optional(Ok(vec![1u32])).unwrap(), vec![1]);
     }
 
     #[test]

@@ -43,6 +43,8 @@ const PAGE_ROWS: u32 = 8;
 const TICK_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long to wait before trying again to reach a collector that didn't answer.
 const RETRY: Duration = Duration::from_secs(2);
+/// How long a call to the collector may take: past it, the collector counts as not answering.
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often to look for a new Plasma accent.
 const ACCENT_POLL: Duration = Duration::from_secs(2);
 /// The sidebar's width, and its width with icons only, in windows narrower than `NARROW`.
@@ -167,6 +169,7 @@ pub struct Kounter {
     kdeglobals_seen: Option<std::time::SystemTime>,
     /// An update rate asked of the collector that its summaries don't show yet.
     pending_tick: Option<u32>,
+    _page: Option<Task<()>>,
     _detail: Option<Task<()>>,
     _feed: Option<Task<()>>,
     _set_tick: Option<Task<()>>,
@@ -233,9 +236,9 @@ impl Kounter {
                 }
             }),
             cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
+                // The collector filters: fetch the list for the new filter now.
                 if matches!(event, InputEvent::Change) {
-                    this.show_processes(cx);
-                    cx.notify();
+                    this.refresh(cx);
                 }
             }),
             cx.observe_window_visibility(window, |this, visibility, _, cx| {
@@ -263,6 +266,7 @@ impl Kounter {
             system_accent: None,
             kdeglobals_seen: None,
             pending_tick: None,
+            _page: None,
             _detail: None,
             _feed: None,
             _set_tick: None,
@@ -355,7 +359,7 @@ impl Kounter {
             return;
         };
         let page = self.page;
-        self._detail = Some(cx.spawn(async move |this, cx| {
+        self._page = Some(cx.spawn(async move |this, cx| {
             let fetch = cx
                 .background_executor()
                 .spawn(async move { client::fetch_page(proxy, want).await });
@@ -386,12 +390,14 @@ impl Kounter {
         if self.page != Page::Processes || self.data.status != Status::Running {
             return;
         }
+        // Fetched before the filter last changed: the list for the new one is on its way.
+        if self.data.processes_filter != self.filter_text(cx) {
+            return;
+        }
         let list = self.data.processes.clone();
-        // A filter shows every match, wherever it sits in the tree.
-        let filtering = !self.filter.read(cx).value().is_empty();
+        let filter = self.data.processes_filter.clone();
         self.table.update(cx, |t, cx| {
-            t.delegate_mut().opts.expand_all = filtering;
-            t.delegate_mut().set_processes(list);
+            t.delegate_mut().set_processes(list, &filter);
             reselect(t, cx);
             cx.notify();
         });
@@ -433,8 +439,8 @@ impl Kounter {
         cx.notify();
     }
 
-    /// Replace the process list and the selected process's details, as a tick would. For
-    /// screenshots and tests, which have no collector.
+    /// Replace the process list (as if fetched with the filter in the box) and the selected
+    /// process's details, as a tick would. For screenshots and tests, which have no collector.
     pub fn show(
         &mut self,
         processes: Vec<ProcessInfo>,
@@ -443,6 +449,7 @@ impl Kounter {
     ) {
         self.data.status = Status::Running;
         self.data.processes = processes;
+        self.data.processes_filter = self.filter_text(cx);
         if let Some(d) = detail {
             let pid = d.pid;
             self.data.set_detail(pid, Some(d));
@@ -512,7 +519,10 @@ async fn run_feed(this: WeakEntity<Kounter>, cx: &mut AsyncApp) {
 /// Fetch once per Tick. Returns `Ok` when the view is gone and `Err` when the collector can't
 /// be reached.
 async fn feed(this: &WeakEntity<Kounter>, cx: &mut AsyncApp) -> zbus::Result<()> {
-    let conn = zbus::Connection::session().await?;
+    let conn = zbus::connection::Builder::session()
+        .method_timeout(CALL_TIMEOUT)
+        .build()
+        .await?;
     let proxy = KounterProxy::new(&conn).await?;
     let mut ticks = proxy.receive_tick().await?;
     let stored = proxy.clone();
@@ -549,11 +559,13 @@ async fn feed(this: &WeakEntity<Kounter>, cx: &mut AsyncApp) -> zbus::Result<()>
 }
 
 fn describe(e: &zbus::Error) -> String {
+    use zbus::fdo::Error as Fdo;
     match e {
-        zbus::Error::MethodError(name, _, _)
-            if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" =>
-        {
+        zbus::Error::FDO(e) if matches!(**e, Fdo::ServiceUnknown(_) | Fdo::NameHasNoOwner(_)) => {
             "not running".to_owned()
+        }
+        zbus::Error::InputOutput(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            "not answering".to_owned()
         }
         zbus::Error::InputOutput(_) | zbus::Error::Address(_) => "no session bus".to_owned(),
         other => other.to_string(),
@@ -1148,5 +1160,30 @@ impl Render for Kounter {
                     .child(self.sidebar(window, cx))
                     .child(content),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::describe;
+    use crate::client::tests::error_reply;
+    use std::io;
+
+    #[test]
+    fn describes_why_the_collector_is_unavailable() {
+        for name in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+        ] {
+            assert_eq!(describe(&error_reply(name)), "not running", "{name}");
+        }
+        let timeout = io::Error::new(io::ErrorKind::TimedOut, "timed out");
+        assert_eq!(describe(&timeout.into()), "not answering");
+        let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        assert_eq!(describe(&refused.into()), "no session bus");
+        assert_eq!(
+            describe(&zbus::Error::Address("none".into())),
+            "no session bus"
+        );
     }
 }

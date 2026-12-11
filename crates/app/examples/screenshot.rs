@@ -387,6 +387,7 @@ fn sample_data(page: Page) -> Data {
             p
         })
         .collect(),
+        processes_filter: String::new(),
         detail: Some(Detail {
             pid: 3120,
             ppid: 1500,
