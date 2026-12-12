@@ -13,7 +13,7 @@
 %global clamp_mtime_to_source_date_epoch 0
 
 Name:           kounter
-Version:        0.6.1
+Version:        0.6.2
 Release:        1%{?dist}
 Summary:        A fast system monitor for KDE Plasma
 
@@ -85,6 +85,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/*.desktop
 %{_datadir}/plasma/plasmoids/io.github.iamkaf.kounter/
 
 %changelog
+* Fri Dec 11 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.6.2-1
+- Confirm actions against the same process, keep history and thread graphs whole across gaps, and show fresh disk usage.
+
 * Fri Dec 11 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.6.1-1
 - Use less CPU while paused or hidden, and start faster.
 
