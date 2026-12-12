@@ -29,7 +29,7 @@ use gpui_component::{Icon, IconName, Sizable as _, TitleBar};
 use gpui_kit_assets::IconName as Lucide;
 use kit::tabular;
 use kounter_proto::{KounterProxy, ProcessInfo};
-use processes::{Pane, ProcessTable, ProcessesState, reselect};
+use processes::{ProcessTable, ProcessesState, reselect};
 use ranking::Rank;
 use std::time::Duration;
 
@@ -240,7 +240,7 @@ impl Kounter {
                     let pid = table.read(cx).delegate().pid_at(*ix);
                     if pid.is_some() && pid != table.read(cx).delegate().selected {
                         table.update(cx, |t, _| t.delegate_mut().selected = pid);
-                        this.processes.pane = Pane::Buttons;
+                        this.processes.pending = None;
                         this.processes.copied = None;
                         this.refresh_detail(cx);
                         cx.notify();
@@ -367,7 +367,7 @@ impl Kounter {
             };
             // Drop keyboard focus from the old page, especially its process filter.
             self.focus.focus(window, cx);
-            self.processes.pane = Pane::Buttons;
+            self.processes.pending = None;
             // Another page's list would show for a tick.
             self.data.processes.clear();
             self.show_processes(cx);
@@ -423,6 +423,7 @@ impl Kounter {
 
     /// Hand the latest list to the process table.
     fn show_processes(&mut self, cx: &mut Context<Self>) {
+        self.check_confirmation(cx);
         if self.page != Page::Processes || self.data.status != Status::Running {
             return;
         }
@@ -454,6 +455,7 @@ impl Kounter {
                 let _ = this.update(cx, |t, cx| {
                     if t.selected_process(cx) == Some(pid) {
                         t.data.set_detail(pid, detail);
+                        t.check_confirmation(cx);
                         cx.notify();
                     }
                 });
@@ -486,9 +488,12 @@ impl Kounter {
         self.data.status = Status::Running;
         self.data.processes = processes;
         self.data.processes_filter = self.filter_text(cx);
-        if let Some(d) = detail {
-            let pid = d.pid;
-            self.data.set_detail(pid, Some(d));
+        if let Some(pid) = detail
+            .as_ref()
+            .map(|d| d.pid)
+            .or_else(|| self.selected_process(cx))
+        {
+            self.data.set_detail(pid, detail);
         }
         self.show_processes(cx);
         cx.notify();
@@ -516,10 +521,6 @@ impl Kounter {
         } else {
             self.inspected
         }
-    }
-
-    pub fn pane(&self) -> Pane {
-        self.processes.pane
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {

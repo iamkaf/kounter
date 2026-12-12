@@ -316,6 +316,58 @@ fn the_filter_replaces_rows_held_under_the_pointer(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn end_confirmation_cannot_follow_a_reused_pid(cx: &mut TestAppContext) {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let editor = process(child.id(), 1, "editor", 5.);
+    let (view, cx) = open_processes(cx, vec![editor.clone()]);
+    click(cx, &format!("process {}", editor.pid));
+    view.update(cx, |v, cx| {
+        v.show(vec![editor.clone()], Some(detail(&editor)), cx)
+    });
+    cx.run_until_parked();
+    click(cx, "button end");
+    assert!(cx.debug_bounds("button confirm").is_some());
+    view.update(cx, |v, cx| {
+        v.show(vec![editor.clone()], Some(detail(&editor)), cx)
+    });
+    assert_eq!(cx.read(|cx| view.read(cx).pane()), Pane::ConfirmEnd);
+
+    // While hidden, another process of ours got the same PID.
+    let worker = process(editor.pid, 1, "worker", 5.);
+    let mut replacement = detail(&worker);
+    replacement.start_time = Some(2);
+    view.update(cx, |v, cx| v.show(vec![worker], Some(replacement), cx));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| view.read(cx).pane()), Pane::Buttons);
+    assert_eq!(cx.read(|cx| view.read(cx).selected_process(cx)), None);
+    assert!(cx.debug_bounds("button confirm").is_none());
+    cx.simulate_keystrokes("enter");
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[gpui::test]
+fn end_confirmation_closes_on_exit(cx: &mut TestAppContext) {
+    let editor = process(10, 1, "editor", 5.);
+    let (view, cx) = open_processes(cx, vec![editor.clone()]);
+    click(cx, "process 10");
+    view.update(cx, |v, cx| {
+        v.show(vec![editor.clone()], Some(detail(&editor)), cx)
+    });
+    cx.simulate_keystrokes("delete");
+    assert_eq!(cx.read(|cx| view.read(cx).pane()), Pane::ConfirmEnd);
+
+    view.update(cx, |v, cx| v.show(vec![], None, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| view.read(cx).pane()), Pane::Buttons);
+    assert_eq!(cx.read(|cx| view.read(cx).selected_process(cx)), None);
+}
+
+#[gpui::test]
 fn end_process_asks_first_then_sends_sigterm(cx: &mut TestAppContext) {
     let mut child = std::process::Command::new("sleep")
         .arg("30")

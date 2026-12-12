@@ -205,7 +205,7 @@ impl Kounter {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.inspected = Some(pid);
                             this.processes.copied = None;
-                            this.processes.pane = super::Pane::Buttons;
+                            this.processes.pending = None;
                             this.refresh_detail(cx);
                             cx.notify();
                         }))

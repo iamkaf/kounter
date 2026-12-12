@@ -493,9 +493,20 @@ pub enum Pane {
     Priority,
 }
 
+pub(super) enum Pending {
+    Priority,
+    End {
+        target: (u32, u64),
+        kill: bool,
+        // Open once, when asking. Even if the process exits between ticks,
+        // confirming must never open a new handle for the same PID.
+        handle: std::io::Result<actions::Handle>,
+    },
+}
+
 /// The Processes screen's own state.
 pub struct ProcessesState {
-    pub pane: Pane,
+    pub(super) pending: Option<Pending>,
     pub copied: Option<u32>,
     /// The outcome of the last action, for the selected process.
     pub notice: Option<(u32, String)>,
@@ -506,7 +517,7 @@ pub struct ProcessesState {
 impl ProcessesState {
     pub fn new() -> Self {
         Self {
-            pane: Pane::Buttons,
+            pending: None,
             copied: None,
             notice: None,
             ended: None,
@@ -1081,7 +1092,7 @@ impl Kounter {
     fn actions(&self, d: &Detail, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pid = d.pid;
         let row = div().flex().flex_wrap().items_center().gap(px(6.));
-        match self.processes.pane {
+        match self.pane() {
             Pane::Buttons => {
                 let lingering = self.processes.ended.is_some_and(|(p, start, at)| {
                     p == pid && Some(start) == d.start_time && at.elapsed() >= GRACE
@@ -1101,7 +1112,7 @@ impl Kounter {
                 )
                 .child(
                     button("priority", "Priority…").on_click(cx.listener(|this, _, _, cx| {
-                        this.processes.pane = Pane::Priority;
+                        this.processes.pending = Some(Pending::Priority);
                         cx.notify();
                     })),
                 )
@@ -1109,22 +1120,20 @@ impl Kounter {
                 .child(if lingering {
                     danger("force-quit", "Force quit")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.processes.pane = Pane::ConfirmKill;
-                            cx.notify();
+                            this.ask_end(true, cx);
                         }))
                         .into_any_element()
                 } else {
                     danger("end", "End process")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.processes.pane = Pane::ConfirmEnd;
-                            cx.notify();
+                            this.ask_end(false, cx);
                         }))
                         .into_any_element()
                 })
                 .into_any_element()
             }
             Pane::ConfirmEnd | Pane::ConfirmKill => {
-                let kill = self.processes.pane == Pane::ConfirmKill;
+                let kill = self.pane() == Pane::ConfirmKill;
                 let question = if kill {
                     format!(
                         "Force {} to quit? It gets no chance to save anything.",
@@ -1133,7 +1142,6 @@ impl Kounter {
                 } else {
                     format!("End {}? Unsaved work in it may be lost.", d.name)
                 };
-                let start = d.start_time.unwrap_or(0);
                 div()
                     .flex()
                     .flex_col()
@@ -1148,15 +1156,13 @@ impl Kounter {
                             .child(div().flex_1())
                             .child(button("cancel", "Cancel").on_click(cx.listener(
                                 |this, _, _, cx| {
-                                    this.processes.pane = Pane::Buttons;
+                                    this.processes.pending = None;
                                     cx.notify();
                                 },
                             )))
                             .child(
                                 danger("confirm", if kill { "Force quit" } else { "End process" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.confirm(pid, start, kill, cx)
-                                    })),
+                                    .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
                             ),
                     )
                     .into_any_element()
@@ -1180,7 +1186,7 @@ impl Kounter {
                                 b.border_color(hsla(accent())).text_color(gpui::white())
                             })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.processes.pane = Pane::Buttons;
+                                this.processes.pending = None;
                                 let tids = tids.clone();
                                 this.act(pid, move |_| actions::set_nice(&tids, nice), cx);
                             }))
@@ -1190,7 +1196,7 @@ impl Kounter {
                             .flex()
                             .child(button("cancel", "Cancel").on_click(cx.listener(
                                 |this, _, _, cx| {
-                                    this.processes.pane = Pane::Buttons;
+                                    this.processes.pending = None;
                                     cx.notify();
                                 },
                             ))),
@@ -1200,11 +1206,59 @@ impl Kounter {
         }
     }
 
-    /// Ending (or, with `kill`, force-quitting) confirmed.
-    fn confirm(&mut self, pid: u32, start: u64, kill: bool, cx: &mut Context<Self>) {
-        self.processes.pane = Pane::Buttons;
+    pub fn pane(&self) -> Pane {
+        match self.processes.pending {
+            None => Pane::Buttons,
+            Some(Pending::Priority) => Pane::Priority,
+            Some(Pending::End { kill: false, .. }) => Pane::ConfirmEnd,
+            Some(Pending::End { kill: true, .. }) => Pane::ConfirmKill,
+        }
+    }
+
+    fn end_target(&self, cx: &App) -> Option<(u32, u64)> {
+        let d = self.data.detail.as_ref()?;
+        if d.uid != self.uid
+            || d.pid != self.selected_process(cx)?
+            || matches!(d.state, b'X' | b'Z')
+        {
+            return None;
+        }
+        Some((d.pid, d.start_time?))
+    }
+
+    fn ask_end(&mut self, kill: bool, cx: &mut Context<Self>) {
+        if let Some(target) = self.end_target(cx) {
+            self.processes.pending = Some(Pending::End {
+                target,
+                kill,
+                handle: actions::Handle::open(target.0),
+            });
+        } else if let Some(pid) = self.selected_process(cx) {
+            self.processes.notice = Some((pid, "Cannot verify the process identity.".into()));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn check_confirmation(&mut self, cx: &mut Context<Self>) {
+        if let Some(Pending::End { target, .. }) = self.processes.pending
+            && self.end_target(cx) != Some(target)
+        {
+            self.close_details(cx);
+        }
+    }
+
+    fn confirm(&mut self, cx: &mut Context<Self>) {
+        self.check_confirmation(cx);
+        let Some(Pending::End {
+            target: (pid, start),
+            kill,
+            handle,
+        }) = self.processes.pending.take()
+        else {
+            return;
+        };
         let signal = if kill { Signal::Kill } else { Signal::End };
-        if self.act(pid, |pid| actions::signal(pid, signal), cx) && !kill {
+        if self.act(pid, |_| handle?.send(signal), cx) && !kill {
             self.processes.ended = Some((pid, start, Instant::now()));
         }
     }
@@ -1212,7 +1266,7 @@ impl Kounter {
     pub(super) fn close_details(&mut self, cx: &mut Context<Self>) {
         if self.inspected.take().is_some() {
             self._detail = None;
-            self.processes.pane = Pane::Buttons;
+            self.processes.pending = None;
             cx.notify();
             return;
         }
@@ -1220,7 +1274,7 @@ impl Kounter {
             t.delegate_mut().selected = None;
             t.clear_selection(cx);
         });
-        self.processes.pane = Pane::Buttons;
+        self.processes.pending = None;
         self._detail = None;
         cx.notify();
     }
@@ -1228,7 +1282,7 @@ impl Kounter {
     /// Delete, Enter and Escape on the Processes screen. Returns whether the key was used.
     pub(super) fn processes_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         if key == "escape"
-            && self.processes.pane == Pane::Buttons
+            && self.processes.pending.is_none()
             && self.selected_process(cx).is_some()
         {
             self.close_details(cx);
@@ -1242,12 +1296,10 @@ impl Kounter {
         else {
             return false;
         };
-        let (pid, start, own) = (d.pid, d.start_time.unwrap_or(0), d.uid == self.uid);
-        match (key, self.processes.pane) {
-            ("delete", Pane::Buttons) if own => self.processes.pane = Pane::ConfirmEnd,
-            ("enter", Pane::ConfirmEnd) => self.confirm(pid, start, false, cx),
-            ("enter", Pane::ConfirmKill) => self.confirm(pid, start, true, cx),
-            ("escape", pane) if pane != Pane::Buttons => self.processes.pane = Pane::Buttons,
+        match (key, self.pane()) {
+            ("delete", Pane::Buttons) if d.uid == self.uid => self.ask_end(false, cx),
+            ("enter", Pane::ConfirmEnd | Pane::ConfirmKill) => self.confirm(cx),
+            ("escape", pane) if pane != Pane::Buttons => self.processes.pending = None,
             _ => return false,
         }
         cx.notify();

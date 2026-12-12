@@ -98,7 +98,7 @@ impl Kounter {
         self.history.snapshot(&self.data);
         self.inspected = None;
         self._detail = None;
-        self.processes.pane = super::Pane::Buttons;
+        self.processes.pending = None;
     }
 
     pub fn pin_sample(&mut self, offset: usize) {
