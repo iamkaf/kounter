@@ -474,3 +474,15 @@ fell from 451/s to 318/s. These short trials ran during heavy compilation, so
 the exact CPU cost varies. The app still receives and applies every tick for
 resume. A historical point without a recorded ranking still redraws the
 comparison with the current values, and a change in collector status redraws too.
+
+### Hidden window
+
+With the window unmapped on Xvfb, let the collector's 10 s process demand
+expire, then measure for 8 s at the 250 ms tick. Before and after dropping
+the feed and accent tasks while hidden, the median of three runs went from
+144 to 119 voluntary switches/s combined, and from 0.23% to 0.13% of a core
+in the app. The original app already skipped the method calls, but still
+received the signals and polled timers. The collector keeps sampling system
+history. `tools/measure.py --pages hidden --tick 250 --seconds 8` checks for
+no collector calls during measurement and a process query after remapping.
+The app's separate activation connection stays up.

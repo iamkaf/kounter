@@ -6,7 +6,7 @@ tools/measure.py [--seconds 30] [--runs 3] [--bin target/before target/release]
 
 Needs Linux, Xvfb, libXtst, dbus-daemon and dbus-monitor. Never sends input to
 the desktop. Startup is from app launch to first live data on Overview, with a
-ready collector. CPU and switches exclude startup and a three-second warm-up.
+ready collector. CPU and switches exclude startup and warm-up (longer for hidden windows).
 """
 import argparse
 from contextlib import contextmanager
@@ -57,7 +57,7 @@ def wait_for(child, log, pattern):
         time.sleep(.01)
 
 
-def select_page(display, page):
+def select_page(display, page, restore=None):
     # Xvfb starts with the pointer over the centered window. Send Ctrl+N,
     # then move the pointer off the window so the process order isn't held.
     x11 = c.CDLL("libX11.so.6")
@@ -67,7 +67,19 @@ def select_page(display, page):
     if not d:
         raise RuntimeError("Cannot open private X server")
     try:
-        if page == "paused":
+        if page == "hidden":
+            if restore:
+                x11.XMapWindow(d, restore)
+            else:
+                root = x11.XDefaultRootWindow(d)
+                window, root_out, unused = c.c_ulong(), c.c_ulong(), c.c_int()
+                x11.XQueryPointer(d, root, c.byref(root_out), c.byref(window),
+                                  *(c.byref(unused) for _ in range(5)))
+                if not window.value:
+                    raise RuntimeError("No window under the pointer on Xvfb")
+                x11.XUnmapWindow(d, window)
+                return window
+        elif page == "paused":
             for down in (1, 0):
                 xtest.XTestFakeKeyEvent(d, x11.XKeysymToKeycode(d, 32), down, 0)
         elif page != "overview":
@@ -137,6 +149,15 @@ def measure(app, collector, seconds):
             median(memory[len(memory) // 2:]), switches / elapsed)
 
 
+@contextmanager
+def trace_calls(env):
+    rule = "type='method_call',interface='io.github.iamkaf.Kounter'"
+    with (tempfile.TemporaryFile() as trace,
+          start("dbus-monitor", "--session", rule, env=env, stdout=trace) as monitor):
+        wait_for(monitor, trace, b"NameAcquired")
+        yield monitor, trace
+
+
 def trial(directory, page, seconds, tick, work):
     # No service activation on the private bus, including desktop portals.
     config = work / "bus.conf"
@@ -161,21 +182,27 @@ def trial(directory, page, seconds, tick, work):
                 match = wait_for(app, log, rb"first data at .*? \(epoch ([\d.]+)\)")
                 startup = (float(match[1]) - launch) * 1000
                 # Confirm the requested view actually queried the collector.
-                with (tempfile.TemporaryFile() as trace,
-                      start("dbus-monitor", "--session", "type='method_call',interface='io.github.iamkaf.Kounter'",
-                            env=env, stdout=trace) as monitor):
-                    wait_for(monitor, trace, b"NameAcquired")
-                    select_page(display, page)
+                with trace_calls(env) as (monitor, trace):
+                    window = select_page(display, page)
                     if page in ("processes", "cpu"):
                         wait_for(monitor, trace, b"uint32 0\n" if page == "processes" else b'string "cpu0"')
-                time.sleep(3)
+                # Hidden trials start once the process scan demand has expired.
+                time.sleep(3 + (max(10, 3 * tick / 1000) if window else 0))
+                if window:
+                    with trace_calls(env) as (monitor, trace):
+                        row = measure(app, collector, seconds)
+                        if b"method call" in os.pread(trace.fileno(), 65536, 0):
+                            raise RuntimeError("Collector queried while hidden")
+                        select_page(display, page, restore=window)
+                        wait_for(monitor, trace, b"member=Processes")
+                        return (*row, startup)
                 return (*measure(app, collector, seconds), startup)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, nargs="+", default=[Path("target/release")])
-    parser.add_argument("--pages", choices=[*PAGES, "paused"], nargs="+", default=list(PAGES))
+    parser.add_argument("--pages", choices=[*PAGES, "paused", "hidden"], nargs="+", default=list(PAGES))
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--tick", type=int, default=1000)

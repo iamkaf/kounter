@@ -141,8 +141,6 @@ pub struct Kounter {
     history: overview::HistoryView,
     filter: Entity<InputState>,
     focus: FocusHandle,
-    /// False while the compositor isn't showing the window: no fetching then.
-    visible: bool,
     hostname: SharedString,
     uid: u32,
     table: Entity<TableState<ProcessTable>>,
@@ -159,7 +157,7 @@ pub struct Kounter {
     pending_tick: Option<u32>,
     _page: Option<Task<()>>,
     _detail: Option<Task<()>>,
-    _feed: Option<Task<()>>,
+    feed: Option<Task<()>>,
     _set_tick: Option<Task<()>>,
     _accent: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -177,18 +175,43 @@ impl Kounter {
                 ));
             });
         }
-        this._feed = Some(cx.spawn(async move |this, cx| run_feed(this, cx).await));
         this.settings = crate::settings::Settings::load();
         this.persist = true;
-        this.check_system_accent(cx);
-        this.apply_accent(cx);
+        this.follow(cx);
+        this._subscriptions.push(cx.observe_window_visibility(
+            window,
+            |this, visibility, _, cx| {
+                if visibility.is_visible() {
+                    if this.feed.is_none() {
+                        this.follow(cx);
+                        cx.notify();
+                    }
+                } else {
+                    // Dropping the tasks also releases the Tick subscription, retry
+                    // timer and accent poll. Activation uses a separate connection.
+                    this.feed = None;
+                    this._accent = None;
+                    this._page = None;
+                    this._detail = None;
+                    this.proxy = None;
+                }
+            },
+        ));
+        this
+    }
+
+    /// Subscribe while visible. The first fetch also catches up after a gap.
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        self.feed = Some(cx.spawn(async move |this, cx| run_feed(this, cx).await));
+        self.check_system_accent(cx);
+        self.apply_accent(cx);
         // Notice a new Plasma accent: kdeglobals is small, but only re-read when it changes.
-        this._accent = Some(cx.spawn(async move |this, cx| {
+        self._accent = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(ACCENT_POLL).await;
                 let gone = this
                     .update(cx, |t, cx| {
-                        if t.visible && t.check_system_accent(cx) {
+                        if t.check_system_accent(cx) {
                             t.apply_accent(cx);
                         }
                     })
@@ -198,7 +221,6 @@ impl Kounter {
                 }
             }
         }));
-        this
     }
 
     /// A view showing fixed `data`, for screenshots and tests.
@@ -234,10 +256,6 @@ impl Kounter {
                     this.refresh(cx);
                 }
             }),
-            cx.observe_window_visibility(window, |this, visibility, _, cx| {
-                this.visible = visibility.is_visible();
-                cx.notify();
-            }),
         ];
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -252,7 +270,6 @@ impl Kounter {
             history: overview::HistoryView::default(),
             filter,
             focus,
-            visible: true,
             hostname: hostname().into(),
             uid,
             table,
@@ -265,7 +282,7 @@ impl Kounter {
             pending_tick: None,
             _page: None,
             _detail: None,
-            _feed: None,
+            feed: None,
             _set_tick: None,
             _accent: None,
             _subscriptions: subscriptions,
@@ -297,10 +314,7 @@ impl Kounter {
         self.filter.read(cx).focus_handle(cx).is_focused(window)
     }
 
-    fn want(&self, cx: &App) -> Option<Want> {
-        if !self.visible {
-            return None;
-        }
+    fn want(&self, cx: &App) -> Want {
         let mut want = Want {
             last_seq: self.data.last_seq(),
             last_tick: self.data.last_tick(),
@@ -325,7 +339,7 @@ impl Kounter {
             Page::Sensors => want.sensors = true,
             Page::Settings => {}
         }
-        Some(want)
+        want
     }
 
     /// Show `page`.
@@ -365,9 +379,7 @@ impl Kounter {
         let Some(proxy) = self.proxy.clone() else {
             return;
         };
-        let Some(want) = self.want(cx) else {
-            return;
-        };
+        let want = self.want(cx);
         let page = self.page;
         let rank = self.rank;
         self._page = Some(cx.spawn(async move |this, cx| {
@@ -581,26 +593,24 @@ async fn feed(this: &WeakEntity<Kounter>, cx: &mut AsyncApp) -> zbus::Result<()>
         let Ok(want) = this.update(cx, |t, cx| t.want(cx)) else {
             return Ok(());
         };
-        if let Some(want) = want {
-            let query = want.processes;
-            let mut update = cx
-                .background_executor()
-                .spawn(client::fetch(proxy.clone(), want))
-                .await?;
-            let applied = this.update(cx, |t, cx| {
-                if t.data.summary.is_none() {
-                    crate::report("first data");
-                }
-                // A tick can finish after a page or ranking change. Its samples are
-                // still current, but its process rows belong to the old query.
-                if t.want(cx).is_none_or(|w| w.processes != query) {
-                    update.discard_processes();
-                }
-                t.apply(update, cx);
-            });
-            if applied.is_err() {
-                return Ok(());
+        let query = want.processes;
+        let mut update = cx
+            .background_executor()
+            .spawn(client::fetch(proxy.clone(), want))
+            .await?;
+        let applied = this.update(cx, |t, cx| {
+            if t.data.summary.is_none() {
+                crate::report("first data");
             }
+            // A tick can finish after a page or ranking change. Its samples are
+            // still current, but its process rows belong to the old query.
+            if t.want(cx).processes != query {
+                update.discard_processes();
+            }
+            t.apply(update, cx);
+        });
+        if applied.is_err() {
+            return Ok(());
         }
         // Wait for the next tick. If none comes, ask anyway: that finds a collector that died.
         let timeout = cx.background_executor().timer(TICK_TIMEOUT);
