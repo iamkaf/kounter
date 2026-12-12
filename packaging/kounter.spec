@@ -13,7 +13,7 @@
 %global clamp_mtime_to_source_date_epoch 0
 
 Name:           kounter
-Version:        0.3.0
+Version:        0.4.0
 Release:        1%{?dist}
 Summary:        A fast system monitor for KDE Plasma
 
@@ -85,6 +85,12 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/*.desktop
 %{_datadir}/plasma/plasmoids/io.github.iamkaf.kounter/
 
 %changelog
+* Fri Dec 11 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.4.0-1
+- Move the desktop app to official GPUI 0.3.0.
+- Compare CPU and GPU histories on Overview, add disk activity, and let the
+  process table fill the window when the details pane is closed.
+- Fix stale process names, private memory, filtering and collector error reporting.
+
 * Mon Dec 07 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.3.0-1
 - App: CPU, Memory, GPU, Disks, Network and Sensors pages, each with its busiest
   processes. The sidebar is on every page, Processes included, with each page's reading,
