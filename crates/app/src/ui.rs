@@ -1,4 +1,4 @@
-//! The window: title bar, sidebar and the page it selects.
+//! The window, page navigation and collector feed.
 
 mod cpu;
 mod devices;
@@ -7,6 +7,7 @@ mod memory;
 mod overview;
 mod preferences;
 mod processes;
+mod ranking;
 
 use crate::client::{self, Data, Processes, Status, Want};
 use crate::format;
@@ -25,9 +26,10 @@ use gpui_component::table::{TableDelegate as _, TableEvent, TableState};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName, Sizable as _, TitleBar};
 use gpui_kit_assets::IconName as Lucide;
-use kit::{DASH, card, tabular};
-use kounter_proto::{KounterProxy, ProcessInfo, sort};
+use kit::tabular;
+use kounter_proto::{KounterProxy, ProcessInfo};
 use processes::{Pane, ProcessTable, ProcessesState, reselect};
+use ranking::Rank;
 use std::time::Duration;
 
 /// The details pane's states, for tests.
@@ -35,10 +37,7 @@ pub mod processes_pane {
     pub use super::processes::Pane;
 }
 
-/// Rows in the Overview's process table.
-const TOP_ROWS: u32 = 6;
-/// Rows in the process tables of the CPU, Memory, GPU and Disks pages.
-const PAGE_ROWS: u32 = 8;
+const TOP_ROWS: u32 = 16;
 /// How long to wait for a Tick before asking the collector directly.
 const TICK_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long to wait before trying again to reach a collector that didn't answer.
@@ -47,24 +46,6 @@ const RETRY: Duration = Duration::from_secs(2);
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often to look for a new Plasma accent.
 const ACCENT_POLL: Duration = Duration::from_secs(2);
-/// The sidebar's width, and its width with icons only, in windows narrower than `NARROW`.
-const SIDEBAR_WIDTH: f32 = 216.;
-const SIDEBAR_ICONS: f32 = 60.;
-const NARROW: f32 = 1200.;
-
-/// Whether the sidebar shows icons only.
-fn narrow(window: &Window) -> bool {
-    f32::from(window.viewport_size().width) < NARROW
-}
-
-fn sidebar_width(window: &Window) -> f32 {
-    if narrow(window) {
-        SIDEBAR_ICONS
-    } else {
-        SIDEBAR_WIDTH
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Overview,
@@ -151,6 +132,10 @@ pub struct Kounter {
     data: Data,
     page: Page,
     range: Range,
+    rank: Rank,
+    sensor_kind: Option<&'static str>,
+    inspected: Option<u32>,
+    history: overview::HistoryView,
     filter: Entity<InputState>,
     focus: FocusHandle,
     /// False while the compositor isn't showing the window: no fetching then.
@@ -230,6 +215,7 @@ impl Kounter {
                     if pid.is_some() && pid != table.read(cx).delegate().selected {
                         table.update(cx, |t, _| t.delegate_mut().selected = pid);
                         this.processes.pane = Pane::Buttons;
+                        this.processes.copied = None;
                         this.refresh_detail(cx);
                         cx.notify();
                     }
@@ -252,6 +238,10 @@ impl Kounter {
             data,
             page: Page::Overview,
             range: Range::Minute,
+            rank: Rank::Cpu,
+            sensor_kind: None,
+            inspected: None,
+            history: overview::HistoryView::default(),
             filter,
             focus,
             visible: true,
@@ -313,19 +303,16 @@ impl Kounter {
             ..Want::default()
         };
         match self.page {
-            Page::Overview => want.processes = Processes::Top(TOP_ROWS, sort::CPU),
+            Page::Overview | Page::Cpu | Page::Memory | Page::Gpu | Page::Disks => {
+                want.processes = Processes::Top(TOP_ROWS, self.rank.key());
+                want.detail = self.inspected;
+                want.thread_history = self.page == Page::Cpu && !self.data.thread_history_full;
+            }
             Page::Processes => {
                 want.processes = Processes::All;
                 want.filter = self.filter.read(cx).value().to_string();
                 want.detail = self.table.read(cx).delegate().selected;
             }
-            Page::Cpu => {
-                want.processes = Processes::Top(PAGE_ROWS, sort::CPU);
-                want.thread_history = !self.data.thread_history_full;
-            }
-            Page::Memory => want.processes = Processes::Top(PAGE_ROWS, sort::MEMORY),
-            Page::Gpu => want.processes = Processes::Top(PAGE_ROWS, sort::GPU),
-            Page::Disks => want.processes = Processes::Top(PAGE_ROWS, sort::DISK),
             Page::Network => {}
             Page::Sensors => want.sensors = true,
             Page::Settings => {}
@@ -337,6 +324,15 @@ impl Kounter {
     pub fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page {
             self.page = page;
+            self.history = overview::HistoryView::default();
+            self.inspected = None;
+            self._detail = None;
+            self.rank = match page {
+                Page::Gpu => Rank::Gpu,
+                Page::Memory => Rank::Memory,
+                Page::Disks => Rank::Disk,
+                _ => Rank::Cpu,
+            };
             // Drop keyboard focus from the old page, especially its process filter.
             self.focus.focus(window, cx);
             self.processes.pane = Pane::Buttons;
@@ -357,13 +353,14 @@ impl Kounter {
             return;
         };
         let page = self.page;
+        let rank = self.rank;
         self._page = Some(cx.spawn(async move |this, cx| {
             let fetch = cx
                 .background_executor()
                 .spawn(async move { client::fetch_page(proxy, want).await });
             if let Ok(update) = fetch.await {
                 let _ = this.update(cx, |t, cx| {
-                    if t.page == page {
+                    if t.page == page && t.rank == rank {
                         t.data.apply_page(update);
                         t.show_processes(cx);
                         cx.notify();
@@ -375,7 +372,11 @@ impl Kounter {
 
     /// Take a tick's data.
     fn apply(&mut self, update: client::Update, cx: &mut Context<Self>) {
+        let record = self.page == Page::Overview && update.has_processes();
         self.data.apply(update);
+        if record {
+            self.history.record(&self.data);
+        }
         if self.pending_tick.is_some() && self.pending_tick == self.data.last_tick() {
             self.pending_tick = None;
         }
@@ -403,9 +404,7 @@ impl Kounter {
 
     /// Fetch the selected process's details now rather than at the next tick.
     fn refresh_detail(&mut self, cx: &mut Context<Self>) {
-        let (Some(proxy), Some(pid)) =
-            (self.proxy.clone(), self.table.read(cx).delegate().selected)
-        else {
+        let (Some(proxy), Some(pid)) = (self.proxy.clone(), self.selected_process(cx)) else {
             return;
         };
         self._detail = Some(cx.spawn(async move |this, cx| {
@@ -414,7 +413,7 @@ impl Kounter {
                 .spawn(async move { client::detail(&proxy, pid).await });
             if let Ok(detail) = fetch.await {
                 let _ = this.update(cx, |t, cx| {
-                    if t.table.read(cx).delegate().selected == Some(pid) {
+                    if t.selected_process(cx) == Some(pid) {
                         t.data.set_detail(pid, detail);
                         cx.notify();
                     }
@@ -459,6 +458,9 @@ impl Kounter {
     /// Replace everything the view shows, as the feed would. For screenshots.
     pub fn set_data(&mut self, data: Data, cx: &mut Context<Self>) {
         self.data = data;
+        if self.page == Page::Overview {
+            self.history.record(&self.data);
+        }
         self.show_processes(cx);
         cx.notify();
     }
@@ -470,7 +472,11 @@ impl Kounter {
     }
 
     pub fn selected_process(&self, cx: &App) -> Option<u32> {
-        self.table.read(cx).delegate().selected
+        if self.page == Page::Processes {
+            self.table.read(cx).delegate().selected
+        } else {
+            self.inspected
+        }
     }
 
     pub fn pane(&self) -> Pane {
@@ -480,10 +486,27 @@ impl Kounter {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // `/` jumps to the filter, unless the filter already has the keyboard.
         let key = event.keystroke.key.as_str();
+        if event.keystroke.modifiers.control
+            && let Some(page) = key
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|n| Page::ALL.get(n))
+        {
+            self.go(*page, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.filter_focused(window, cx) {
             return;
         }
-        if key == "/" {
+        if self.page == Page::Overview
+            && (key == "space" || (key == "escape" && self.history.frozen.is_some()))
+        {
+            self.toggle_history(cx);
+            cx.stop_propagation();
+        }
+        if key == "/" || (event.keystroke.modifiers.control && key == "f") {
             self.go(Page::Processes, window, cx);
             self.filter.update(cx, |f, cx| f.focus(window, cx));
             cx.stop_propagation();
@@ -532,13 +555,19 @@ async fn feed(this: &WeakEntity<Kounter>, cx: &mut AsyncApp) -> zbus::Result<()>
             return Ok(());
         };
         if let Some(want) = want {
-            let update = cx
+            let query = want.processes;
+            let mut update = cx
                 .background_executor()
                 .spawn(client::fetch(proxy.clone(), want))
                 .await?;
             let applied = this.update(cx, |t, cx| {
                 if t.data.summary.is_none() {
                     crate::report("first data");
+                }
+                // A tick can finish after a page or ranking change. Its samples are
+                // still current, but its process rows belong to the old query.
+                if t.want(cx).is_none_or(|w| w.processes != query) {
+                    update.discard_processes();
                 }
                 t.apply(update, cx);
             });
@@ -610,10 +639,10 @@ fn logo() -> impl IntoElement {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Title bar and sidebar
+// Title bar and navigation
 
 impl Kounter {
-    fn title_bar(&self) -> impl IntoElement {
+    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let brand = div()
             .flex()
             .items_center()
@@ -633,7 +662,7 @@ impl Kounter {
                     .truncate()
                     .child(self.hostname.clone()),
             );
-        let filter = (self.page == Page::Processes).then(|| {
+        let filter = if self.page == Page::Processes {
             div()
                 .flex()
                 .items_center()
@@ -669,187 +698,144 @@ impl Kounter {
                         .rounded(px(4.))
                         .child("/"),
                 )
-        });
+        } else {
+            div().mr(px(12.)).child(
+                div()
+                    .id("find-process")
+                    .debug_selector(|| "find process".to_owned())
+                    .role(gpui::Role::Button)
+                    .aria_label("Find a process")
+                    .h(px(30.))
+                    .w(px(238.))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .px(px(10.))
+                    .rounded(CONTROL_RADIUS)
+                    .bg(hsla(BG))
+                    .border_1()
+                    .border_color(hsla(LINE))
+                    .cursor_pointer()
+                    .text_color(hsla(MUTED))
+                    .text_size(px(13.))
+                    .hover(|d| d.border_color(hsla(MUTED)))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                        window.prevent_default()
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.go(Page::Processes, window, cx);
+                        this.filter.update(cx, |f, cx| f.focus(window, cx));
+                    }))
+                    .child(Icon::new(IconName::Search).with_size(px(14.)))
+                    .child(div().flex_1().child("Find a process"))
+                    .child(kit::mono().child("/")),
+            )
+        };
         TitleBar::new()
-            .h(px(48.))
+            .h(px(46.))
             .pl(px(18.))
             .child(brand)
-            .children(filter)
+            .child(filter)
     }
 
-    fn nav_value(&self, page: Page) -> String {
-        let Some(s) = &self.data.summary else {
-            return String::new();
-        };
-        match page {
-            Page::Overview | Page::Settings => String::new(),
-            Page::Processes => s.processes.map(|n| n.to_string()).unwrap_or_default(),
-            Page::Cpu => format!("{:.0}%", s.cpu),
-            Page::Memory => format!("{:.0}%", s.mem_percent()),
-            Page::Gpu => s
-                .gpu
-                .as_ref()
-                .map_or(DASH.to_owned(), |g| format!("{:.0}%", g.load)),
-            Page::Disks => match (s.disk_read, s.disk_write) {
-                (Some(r), Some(w)) => format::rate(r + w),
-                _ => String::new(),
-            },
-            Page::Network => s.net_down.map(format::rate).unwrap_or_default(),
-            Page::Sensors => s.cpu_temp.map(|t| format!("{t:.0} °C")).unwrap_or_default(),
-        }
-    }
-
-    fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let icons = narrow(window);
-        let items = Page::ALL.map(|page| self.nav_item(page, icons, cx));
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(sidebar_width(window)))
-            .bg(hsla(SURFACE))
-            .px(px(10.))
-            .py(px(12.))
-            .gap(px(2.))
-            .border_r_1()
-            .border_color(hsla(LINE_SOFT))
-            .children(items.into_iter().enumerate().map(|(i, item)| {
-                div()
-                    .when(i == 2, |d| {
-                        d.child(div().mx(px(10.)).my(px(12.)).h(px(1.)).bg(hsla(LINE)))
-                    })
-                    .child(item)
-            }))
-            .child(div().flex_1())
-            .child(self.nav_item(Page::Settings, icons, cx))
-            .child(div().h(px(10.)))
-            .child(self.collector_status(icons))
-    }
-
-    fn nav_item(
-        &self,
-        page: Page,
-        icons: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let active = page == self.page;
-        let item = div()
-            .id(page.label())
-            .role(gpui::Role::Tab)
-            .aria_label(page.label())
-            .aria_selected(active)
-            .debug_selector(|| format!("nav {}", page.label()))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .h(px(40.))
-            .px(px(10.))
-            .rounded(CONTROL_RADIUS)
-            .cursor_pointer()
-            .text_size(px(14.))
-            .map(|d| {
-                if active {
-                    d.bg(alpha(accent(), 0.15))
-                        .text_color(hsla(TEXT))
-                        .font_weight(FontWeight::MEDIUM)
-                } else {
-                    d.text_color(hsla(TEXT_2))
-                        .hover(|s| s.bg(hsla(SURFACE_2)).text_color(hsla(TEXT)))
-                }
-            })
-            .on_click(cx.listener(move |this, _, window, cx| this.go(page, window, cx)))
-            .child(
-                Icon::new(page.icon())
-                    .with_size(px(17.))
-                    .text_color(hsla(match page {
-                        Page::Cpu => accent(),
-                        Page::Gpu => ACCENT_GPU,
-                        Page::Memory => ACCENT_MEMORY,
-                        Page::Disks => ACCENT_DISK,
-                        Page::Network => ACCENT_NETWORK,
-                        Page::Sensors => WARM,
-                        _ if active => link(),
-                        _ => MUTED,
-                    })),
-            );
-        if icons {
-            let tip: SharedString = match self.nav_value(page) {
-                v if v.is_empty() => page.label().into(),
-                v => format!("{} · {v}", page.label()).into(),
-            };
-            return item
-                .justify_center()
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
-        }
-        item.child(div().flex_1().child(page.label())).child(
+    fn navigation(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let compact = window.viewport_size().width < px(1100.);
+        let tab = |page: Page, cx: &mut Context<Self>| {
+            let active = page == self.page;
             div()
-                .text_size(px(12.))
-                .text_color(hsla(MUTED))
-                .font_weight(FontWeight::NORMAL)
-                .child(self.nav_value(page)),
-        )
-    }
-
-    fn collector_status(&self, icons: bool) -> impl IntoElement {
-        let (dot, title, detail) = match (&self.data.status, &self.data.summary) {
-            (Status::Running, Some(s)) => (
-                OK,
-                "Collector running".to_owned(),
-                format!(
-                    "{:.1}% CPU · {}",
-                    s.collector_cpu,
-                    format::bytes(s.collector_rss)
-                ),
-            ),
-            (Status::Unavailable(why), _) => (
-                DANGER_TEXT,
-                format!("Collector {why}"),
-                "systemctl --user start kounter-collector".to_owned(),
-            ),
-            _ => (MUTED, "Connecting…".to_owned(), String::new()),
-        };
-        if icons {
-            let tip: SharedString = match detail.is_empty() {
-                true => title.into(),
-                false => format!("{title}\n{detail}").into(),
-            };
-            return div()
-                .id("collector status")
-                .h(px(36.))
+                .id(page.label())
+                .role(gpui::Role::Tab)
+                .aria_label(page.label())
+                .aria_selected(active)
+                .debug_selector(move || format!("nav {}", page.label()))
                 .flex()
                 .items_center()
                 .justify_center()
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .child(div().size(px(8.)).rounded_full().bg(hsla(dot)));
-        }
+                .gap(px(7.))
+                .h_full()
+                .px(px(if compact { 10. } else { 15. }))
+                .border_b_2()
+                .border_color(if active {
+                    hsla(accent())
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hsla(if active { link() } else { TEXT_2 }))
+                .cursor_pointer()
+                .hover(|s| s.bg(hsla(SURFACE_2)).text_color(hsla(TEXT)))
+                .on_click(cx.listener(move |this, _, window, cx| this.go(page, window, cx)))
+                .child(Icon::new(page.icon()).with_size(px(16.)))
+                .when(!compact || page != Page::Settings, |d| {
+                    d.child(page.label())
+                })
+                .when(compact && page == Page::Settings, |d| {
+                    d.tooltip(|w, cx| Tooltip::new("Settings").build(w, cx))
+                })
+        };
         div()
-            .id("collector status")
+            .h(px(44.))
+            .px(px(8.))
+            .flex_none()
             .flex()
-            .flex_col()
-            .gap(px(3.))
-            .px(px(12.))
-            .py(px(10.))
+            .items_center()
+            .bg(hsla(SURFACE))
+            .border_b_1()
+            .border_color(hsla(LINE))
+            .children(Page::ALL.map(|page| tab(page, cx)))
+            .child(div().flex_1())
+            .child(tab(Page::Settings, cx))
+    }
+
+    fn status_bar(&self) -> Div {
+        let (color, text) = match (&self.data.status, &self.data.summary) {
+            (Status::Running, Some(s)) => (OK, format!("Live   ·   {}", format::tick(s.tick_ms))),
+            (Status::Unavailable(why), _) => (
+                DANGER_TEXT,
+                format!("Collector {why}   ·   systemctl --user start kounter-collector"),
+            ),
+            _ => (MUTED, "Connecting…".to_owned()),
+        };
+        div()
+            .flex_none()
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(20.))
+            .bg(hsla(SURFACE))
             .border_t_1()
             .border_color(hsla(LINE))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(div().size(px(7.)).rounded_full().bg(hsla(dot)))
-                    .child(title),
+            .text_size(px(12.))
+            .text_color(hsla(MUTED))
+            .child(div().size(px(7.)).rounded_full().bg(hsla(color)))
+            .child(div().text_color(hsla(TEXT_2)).truncate().child(text))
+            .when_some(
+                self.data
+                    .summary
+                    .as_ref()
+                    .filter(|_| self.data.status == Status::Running),
+                |d, s| {
+                    let mut stats = vec![];
+                    if let Some(p) = s.processes {
+                        stats.push(format!("{p} processes"));
+                    }
+                    if let Some(t) = s.threads {
+                        stats.push(format!("{} threads", format::grouped(t.into())));
+                    }
+                    if let Some(u) = s.uptime {
+                        stats.push(format!("Up {}", kit::uptime(u)));
+                    }
+                    d.child(div().ml(px(12.)).child(stats.join("    ·    ")))
+                        .child(div().flex_1())
+                        .child(format!(
+                            "Collector   {:.1}% CPU    {}",
+                            s.collector_cpu,
+                            format::bytes(s.collector_rss)
+                        ))
+                },
             )
-            .when(!detail.is_empty(), |d| {
-                d.child(
-                    div()
-                        .pl(px(15.))
-                        .text_size(px(11.))
-                        .text_color(hsla(MUTED))
-                        .child(detail),
-                )
-            })
     }
 
     /// The control that picks how far back the graphs reach.
@@ -877,7 +863,12 @@ impl Kounter {
                     }
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.range == r {
+                        return;
+                    }
                     this.range = r;
+                    this.history.cursor = None;
+                    this.history.pinned = None;
                     cx.notify();
                 }))
                 .child(r.label())
@@ -897,252 +888,23 @@ impl Kounter {
     fn range_slots(&self) -> usize {
         self.data.samples(self.range.seconds())
     }
-
-    /// The busiest processes the page asked for, in a card, with `by` drawn as a bar.
-    fn top_processes(
-        &self,
-        title: &'static str,
-        by: Column,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let count = self
-            .data
-            .summary
-            .as_ref()
-            .and_then(|s| s.processes)
-            .map(|n| format!("View all {n}"))
-            .unwrap_or_else(|| "View all".to_owned());
-        let gpu = self.data.summary.as_ref().is_some_and(|s| s.gpu.is_some());
-        let columns: Vec<Column> = Column::ALL
-            .into_iter()
-            .filter(|&c| c != Column::Gpu || gpu)
-            .collect();
-        let header = div()
-            .flex()
-            .items_center()
-            .h(px(32.))
-            .bg(alpha(BG, 0.4))
-            .border_b_1()
-            .border_color(hsla(LINE_SOFT))
-            .text_size(px(12.))
-            .text_color(hsla(MUTED))
-            .font_weight(FontWeight::MEDIUM)
-            .children(columns.iter().map(|&c| {
-                c.cell(c == by)
-                    .child(c.label())
-                    .when(c == by, |d| d.text_color(hsla(TEXT)))
-            }));
-        let rows = if self.page == Page::Overview {
-            TOP_ROWS
-        } else {
-            PAGE_ROWS
-        };
-        let list: Vec<&ProcessInfo> = self
-            .data
-            .processes
-            .iter()
-            .filter(|p| by != Column::Gpu || p.gpu >= 0.0)
-            .take(rows as usize)
-            .collect();
-        let peak = list.iter().map(|p| by.value(p)).fold(by.floor(), f64::max);
-        let rows = list.iter().enumerate().map(|(i, p)| {
-            div()
-                .flex()
-                .items_center()
-                .h(px(38.))
-                .when(i + 1 < list.len(), |r| {
-                    r.border_b_1().border_color(hsla(LINE_SOFT))
-                })
-                .text_size(px(13.))
-                .children(columns.iter().map(|&c| {
-                    let cell = c.cell(c == by);
-                    match c {
-                        Column::Name => cell
-                            .font_features(kit::words())
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .child(p.name.clone()),
-                        Column::Pid => cell.text_color(hsla(MUTED)).child(p.pid.to_string()),
-                        _ if c == by => cell.child(bar(c.value(p), peak, c.color(), c.text(p))),
-                        _ => cell.text_color(hsla(TEXT_2)).child(c.text(p)),
-                    }
-                }))
-        });
-        let empty = list.is_empty().then(|| {
-            kit::empty(if self.data.summary.is_none() {
-                "Waiting for the collector…"
-            } else if by == Column::Gpu {
-                "No process has the GPU open."
-            } else {
-                "No processes."
-            })
-        });
-        card()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .px(px(16.))
-                    .pt(px(14.))
-                    .pb(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("all-processes {title}")))
-                            .role(gpui::Role::Button)
-                            .aria_label("Show all processes")
-                            .debug_selector(|| "all processes".to_owned())
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .text_size(px(13.))
-                            .text_color(hsla(link()))
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(gpui::rgb(0xCDEEFF)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.go(Page::Processes, window, cx)
-                            }))
-                            .child(count)
-                            .child(Icon::new(IconName::ChevronRight).with_size(px(14.))),
-                    ),
-            )
-            .child(header)
-            .children(rows)
-            .children(empty)
-            .child(div().h(px(4.)))
-    }
-}
-
-/// A column of the small process tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Column {
-    Name,
-    Pid,
-    Cpu,
-    Memory,
-    Gpu,
-    Disk,
-}
-
-impl Column {
-    const ALL: [Column; 6] = [
-        Column::Name,
-        Column::Pid,
-        Column::Cpu,
-        Column::Memory,
-        Column::Gpu,
-        Column::Disk,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Column::Name => "Name",
-            Column::Pid => "PID",
-            Column::Cpu => "CPU",
-            Column::Memory => "Memory",
-            Column::Gpu => "GPU",
-            Column::Disk => "Disk",
-        }
-    }
-
-    /// A cell of this column; the one drawn as a bar is wider.
-    fn cell(self, wide: bool) -> Div {
-        let d = div()
-            .px(px(12.))
-            .min_w_0()
-            .flex_none()
-            .when(self != Column::Name, |d| d.text_right());
-        match self {
-            Column::Name => d.flex_1().flex_basis(px(0.)).pl(px(16.)),
-            _ if wide => d.w(px(240.)),
-            Column::Pid => d.w(px(84.)),
-            Column::Cpu => d.w(px(80.)),
-            Column::Memory => d.w(px(100.)),
-            Column::Gpu => d.w(px(70.)),
-            Column::Disk => d.w(px(120.)).pr(px(16.)),
-        }
-    }
-
-    fn value(self, p: &ProcessInfo) -> f64 {
-        match self {
-            Column::Cpu => p.cpu,
-            Column::Memory => p.memory as f64,
-            Column::Gpu => p.gpu,
-            Column::Disk => p.disk,
-            Column::Name | Column::Pid => 0.0,
-        }
-    }
-
-    /// The least a full bar stands for, so an idle machine's 0.1% doesn't fill one.
-    fn floor(self) -> f64 {
-        match self {
-            Column::Cpu | Column::Gpu => 10.0,
-            Column::Disk => 1e6,
-            Column::Memory | Column::Name | Column::Pid => 0.0,
-        }
-    }
-
-    fn text(self, p: &ProcessInfo) -> String {
-        match self {
-            Column::Name => p.name.clone(),
-            Column::Pid => p.pid.to_string(),
-            Column::Cpu => format::percent(p.cpu),
-            Column::Memory => format::bytes(p.memory),
-            Column::Gpu if p.gpu < 0.0 => DASH.to_owned(),
-            Column::Gpu => format!("{:.0}%", p.gpu),
-            Column::Disk if p.disk <= 0.0 => DASH.to_owned(),
-            Column::Disk => format::rate(p.disk),
-        }
-    }
-
-    fn color(self) -> u32 {
-        match self {
-            Column::Memory => ACCENT_MEMORY,
-            Column::Gpu => ACCENT_GPU,
-            Column::Disk => ACCENT_DISK,
-            _ => accent(),
-        }
-    }
-}
-
-/// A bar and its value, the bar scaled to the largest value in the table (or its floor).
-fn bar(value: f64, peak: f64, color: u32, text: String) -> impl IntoElement {
-    let frac = if peak > 0.0 {
-        (value.max(0.0) / peak) as f32
-    } else {
-        0.0
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .child(kit::meter(frac, color, 4.).flex_1())
-        .child(div().w(px(76.)).flex_none().text_right().child(text))
 }
 
 impl Render for Kounter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page: AnyElement = match self.page {
-            Page::Overview => self.overview(cx).into_any_element(),
+            Page::Overview => self.overview(window, cx).into_any_element(),
             Page::Processes => self.processes_page(window, cx).into_any_element(),
             Page::Cpu => self.cpu_page(cx).into_any_element(),
             Page::Memory => self.memory_page(cx).into_any_element(),
             Page::Gpu => self.gpu_page(cx).into_any_element(),
             Page::Disks => self.disks_page(cx).into_any_element(),
             Page::Network => self.network_page(cx).into_any_element(),
-            Page::Sensors => self.sensors_page().into_any_element(),
+            Page::Sensors => self.sensors_page(cx).into_any_element(),
             Page::Settings => self.settings_page(cx).into_any_element(),
         };
-        // The Processes screen scrolls its own table; the others scroll as a whole.
-        let content = if self.page == Page::Processes {
+        // Keep the navigation and the ranking fixed as hardware details scroll.
+        let content = if matches!(self.page, Page::Processes | Page::Overview) {
             div().flex_1().min_w_0().child(page)
         } else {
             div().flex_1().min_w_0().child(
@@ -1166,28 +928,31 @@ impl Render for Kounter {
             .on_key_down(cx.listener(Self::on_key_down))
             // Escape reaches the table as its Cancel action; take it first while asking.
             .capture_action(cx.listener(|this, _: &gpui_base::actions::Cancel, _, cx| {
-                if this.page == Page::Processes && this.processes_key("escape", cx) {
+                if (this.page == Page::Processes || this.inspected.is_some())
+                    && this.processes_key("escape", cx)
+                {
                     cx.stop_propagation();
                 }
             }))
             // Before the table, so it can't take these keys for itself.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.page == Page::Processes
+                if (this.page == Page::Processes || this.inspected.is_some())
                     && !this.filter_focused(window, cx)
                     && this.processes_key(event.keystroke.key.as_str(), cx)
                 {
                     cx.stop_propagation();
                 }
             }))
-            .child(self.title_bar())
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.sidebar(window, cx))
-                    .child(content),
-            )
+            .child(self.title_bar(cx))
+            .child(self.navigation(window, cx))
+            .child(div().flex().flex_1().min_h_0().child(content).when(
+                matches!(
+                    self.page,
+                    Page::Overview | Page::Cpu | Page::Memory | Page::Gpu | Page::Disks
+                ),
+                |d| d.child(self.ranking(window, cx)),
+            ))
+            .child(self.status_bar())
     }
 }
 

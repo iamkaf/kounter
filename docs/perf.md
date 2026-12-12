@@ -371,3 +371,29 @@ The 0.4.0 collector also refreshes `statm` when the minor fault count changes. A
 copy-on-write fault can change the private share at constant RSS. The new check uses
 the existing `stat` read and skips `statm` when both values are stable. This case is
 covered by fixtures. The historical live process-scan measurements predate this fix.
+
+## Shared timeline and process inspector, 0.5.0 (2026-12-11)
+
+The Overview records only the selected ranking while the page is open. At the
+fastest tick, the buffer holds 240 samples of up to 16 processes each. Pausing
+takes one in-memory copy of the plotted series. Neither feature adds a collector
+request. The plots preserve minima and maxima when reducing dense series. Grid
+lines and usage bars are painted directly to reduce layout work.
+
+For the comparison, build both versions with the 0.5.0 screenshot example so the
+synthetic readings match. Run the debug example at 1280×960 and 2× scale with
+`KOUNTER_TIMING=1` and `--page overview`, `--page processes` or `--page cpu`.
+Alternate which version goes first over three rounds. Each cell is the median of
+three runs of 101 forced redraws, in milliseconds on the UI thread.
+
+| Page | 0.4.0 | 0.5.0 |
+|---|---:|---:|
+| Overview | 11.4 | 10.3 |
+| Processes | 17.4 | 14.6 |
+| CPU | 21.7 | 17.6 |
+
+Individual runs varied substantially under desktop load. For example, Processes
+ranged from 11.4 to 18.1 ms on 0.4.0 and 10.9 to 20.5 ms on 0.5.0. The medians
+show no consistent slowdown across the three pages. This test excludes capture,
+PNG encoding, collector traffic and GPU presentation. It cannot establish a
+speedup or the live CPU budget.

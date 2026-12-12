@@ -1,7 +1,7 @@
 //! The Processes screen: the table and its filters, and the details pane with the actions.
 
 use super::kit::{DASH, label, mono};
-use super::{Kounter, sidebar_width};
+use super::{Kounter, Page};
 use crate::actions::{self, PRIORITIES, Signal};
 use crate::client::Detail;
 use crate::format;
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 const GRACE: Duration = Duration::from_secs(3);
 const ROW_HEIGHT: f32 = 34.;
 /// The details pane's width.
-const PANE_WIDTH: f32 = 316.;
+const PANE_WIDTH: f32 = 338.;
 
 /// The rows of the process table, and how they're laid out.
 pub struct ProcessTable {
@@ -43,6 +43,9 @@ pub struct ProcessTable {
     loaded: bool,
     /// The name column takes what the others leave.
     name_width: f32,
+    /// Extra width per resource column for inline usage bars.
+    bar_width: f32,
+    peaks: [f64; 4],
 }
 
 impl ProcessTable {
@@ -65,6 +68,8 @@ impl ProcessTable {
             selected: None,
             loaded: false,
             name_width: column_width(Col::Name),
+            bar_width: 0.,
+            peaks: [1.; 4],
         }
     }
 
@@ -89,6 +94,16 @@ impl ProcessTable {
                     gone.cpu = 0.0;
                     shown.insert(row.pid, gone);
                 }
+            }
+        }
+        self.peaks = [10., 1., 10., 1e6];
+        for p in &list {
+            for (peak, value) in self
+                .peaks
+                .iter_mut()
+                .zip([p.cpu, p.memory as f64, p.gpu, p.disk])
+            {
+                *peak = peak.max(value);
             }
         }
         self.shown = shown;
@@ -192,10 +207,10 @@ impl TableDelegate for ProcessTable {
             }
             _ => ColumnSort::Default,
         };
-        let width = if c == Col::Name {
-            self.name_width
-        } else {
-            column_width(c)
+        let width = match c {
+            Col::Name => self.name_width,
+            Col::Cpu | Col::Memory | Col::Disk | Col::Gpu => column_width(c) + self.bar_width,
+            Col::Pid | Col::Threads => column_width(c),
         };
         Column::new(c.label(), c.label())
             .width(px(width))
@@ -360,28 +375,47 @@ impl TableDelegate for ProcessTable {
                 .text_color(hsla(MUTED))
                 .child(p.pid.to_string())
                 .into_any_element(),
-            Col::Cpu => number(cell)
-                .bg(alpha(accent(), cpu_shade(p.cpu)))
-                .child(format::percent(p.cpu))
-                .into_any_element(),
-            Col::Memory => number(cell)
-                .child(format::bytes(p.memory))
-                .into_any_element(),
-            Col::Gpu => number(cell)
-                .child(if p.gpu < 0.0 {
-                    DASH.to_owned()
+            c @ (Col::Cpu | Col::Memory | Col::Gpu | Col::Disk) => {
+                let (index, value, color, text) = match c {
+                    Col::Cpu => (0, p.cpu, accent(), format::percent(p.cpu)),
+                    Col::Memory => (1, p.memory as f64, ACCENT_MEMORY, format::bytes(p.memory)),
+                    Col::Gpu => (
+                        2,
+                        p.gpu,
+                        ACCENT_GPU,
+                        if p.gpu < 0. {
+                            DASH.to_owned()
+                        } else {
+                            format!("{:.0}%", p.gpu)
+                        },
+                    ),
+                    Col::Disk => (
+                        3,
+                        p.disk,
+                        ACCENT_DISK,
+                        if p.disk <= 0. {
+                            DASH.to_owned()
+                        } else {
+                            format::rate(p.disk)
+                        },
+                    ),
+                    _ => unreachable!(),
+                };
+                let share = (value / self.peaks[index]).clamp(0., 1.) as f32;
+                let cell = number(cell).when(value < 0., |d| d.text_color(hsla(MUTED)));
+                if self.bar_width > 0. {
+                    cell.when(value > 0., |d| {
+                        d.justify_between()
+                            .child(super::kit::meter(share, color, 4.).w(px(self.bar_width)))
+                    })
+                    .child(text)
+                    .into_any_element()
                 } else {
-                    format!("{:.0}%", p.gpu)
-                })
-                .into_any_element(),
-            Col::Disk => number(cell)
-                .text_color(hsla(MUTED))
-                .child(if p.disk <= 0.0 {
-                    DASH.to_owned()
-                } else {
-                    format::rate(p.disk)
-                })
-                .into_any_element(),
+                    cell.bg(alpha(color, share * 0.32))
+                        .child(text)
+                        .into_any_element()
+                }
+            }
             Col::Threads => number(cell)
                 .text_color(hsla(MUTED))
                 .child(p.threads.to_string())
@@ -428,11 +462,6 @@ impl TableDelegate for ProcessTable {
     }
 }
 
-/// The CPU cell's background opacity: at most 0.6, reached at 40% of the machine.
-fn cpu_shade(cpu: f64) -> f32 {
-    (cpu / 40.0).clamp(0.0, 0.6) as f32
-}
-
 /// What the action area of the details pane shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Pane {
@@ -446,6 +475,7 @@ pub enum Pane {
 /// The Processes screen's own state.
 pub struct ProcessesState {
     pub pane: Pane,
+    pub copied: Option<u32>,
     /// The outcome of the last action, for the selected process.
     pub notice: Option<(u32, String)>,
     /// A process sent "End" and when, to offer "Force quit" if it lingers.
@@ -456,6 +486,7 @@ impl ProcessesState {
     pub fn new() -> Self {
         Self {
             pane: Pane::Buttons,
+            copied: None,
             notice: None,
             ended: None,
         }
@@ -557,6 +588,32 @@ fn tile(name: &'static str, value: String) -> Div {
 }
 
 impl Kounter {
+    /// Follow the ranking into an unfiltered flat list with the same sort.
+    pub(super) fn all_processes(
+        &mut self,
+        column: Col,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.table.update(cx, |t, cx| {
+            let table = t.delegate_mut();
+            table.opts.view = View::Flat;
+            table.opts.sort = Sort {
+                column,
+                descending: true,
+            };
+            table.opts.mine_only = false;
+            table.opts.gpu_only = false;
+            table.selected = None;
+            table.set_hold(false);
+            t.clear_selection(cx);
+            t.refresh(cx);
+        });
+        self.go(Page::Processes, window, cx);
+    }
+
     /// Give the name column whatever width the window leaves it.
     fn fit_columns(&self, window: &Window, cx: &mut Context<Self>) {
         let others: f32 = Col::ALL
@@ -564,9 +621,8 @@ impl Kounter {
             .filter(|&&c| c != Col::Name)
             .map(|&c| column_width(c))
             .sum();
-        // The sidebar's border, and room for the table's scrollbar.
+        // Leave room for the table scrollbar.
         let free = f32::from(window.viewport_size().width)
-            - sidebar_width(window)
             - if self.selected_process(cx).is_some() {
                 PANE_WIDTH
             } else {
@@ -574,10 +630,17 @@ impl Kounter {
             }
             - others
             - 14.;
-        let width = free.max(column_width(Col::Name)).floor();
-        if self.table.read(cx).delegate().name_width != width {
+        let bar_width = if free >= 365. {
+            ((free - 245.) / 5.).floor().min(155.)
+        } else {
+            0.
+        };
+        let width = (free - bar_width * 4.).max(column_width(Col::Name)).floor();
+        let table = self.table.read(cx).delegate();
+        if table.name_width != width || table.bar_width != bar_width {
             self.table.update(cx, |t, cx| {
                 t.delegate_mut().name_width = width;
+                t.delegate_mut().bar_width = bar_width;
                 t.refresh(cx);
             });
         }
@@ -591,34 +654,21 @@ impl Kounter {
         self.fit_columns(window, cx);
         let table = self.table.read(cx).delegate();
         let opts = &table.opts;
-        let sort = format!(
-            "Sorted by {}",
-            if opts.sort.column == Col::Pid {
-                "PID".to_owned()
-            } else {
-                opts.sort.column.label().to_owned()
-            }
-        );
-        let counts = self
-            .data
-            .summary
-            .as_ref()
-            .and_then(|s| Some((s.processes?, s.threads?)))
-            .map(|(p, t)| {
-                format!(
-                    "{p} processes, {} threads · ",
-                    format::grouped(u64::from(t))
-                )
-            })
-            .unwrap_or_default();
         let status = if table.held() {
-            format!("{counts}{sort} · paused under the pointer")
+            "Row order held while pointing".to_owned()
+        } else if !table.filter.is_empty() || opts.gpu_only || opts.mine_only {
+            format!("{} matches", table.rows.len())
         } else {
-            format!("{counts}{sort}")
+            format!("{} rows", table.rows.len())
         };
         let views = View::ALL.map(|view| {
-            chip(view.label(), view.label(), opts.view == view).on_click(cx.listener(
-                move |this, _, _, cx| {
+            chip(view.label(), view.label(), opts.view == view)
+                .border_0()
+                .h(px(27.))
+                .when(opts.view == view, |d| {
+                    d.bg(hsla(TRACK)).text_color(hsla(TEXT))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.table.update(cx, |t, cx| {
                         t.delegate_mut().opts.view = view;
                         t.delegate_mut().relayout();
@@ -626,8 +676,7 @@ impl Kounter {
                         cx.notify();
                     });
                     cx.notify();
-                },
-            ))
+                }))
         });
         let toggle = |id, text, on: bool, set: fn(&mut Options)| {
             chip(id, text, on).on_click(cx.listener(move |this, _, _, cx| {
@@ -646,10 +695,19 @@ impl Kounter {
             .items_center()
             .gap(px(8.))
             .px(px(16.))
-            .py(px(12.))
+            .py(px(9.))
             .border_b_1()
             .border_color(hsla(LINE_SOFT))
-            .children(views)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .rounded(CONTROL_RADIUS)
+                    .p(px(2.))
+                    .bg(hsla(SURFACE_2))
+                    .children(views),
+            )
             .child(div().w(px(1.)).h(px(20.)).mx(px(4.)).bg(hsla(LINE)))
             .child(toggle("gpu", "Uses GPU", opts.gpu_only, |o| {
                 o.gpu_only = !o.gpu_only
@@ -694,23 +752,27 @@ impl Kounter {
         )
     }
 
-    fn details_pane(&self, pid: u32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn details_pane(
+        &self,
+        pid: u32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let pane = div()
             .id("details")
             .debug_selector(|| "inspector".to_owned())
             .bg(hsla(SURFACE))
-            .w(px(PANE_WIDTH))
+            .when(self.inspected.is_none(), |d| d.w(px(PANE_WIDTH)))
+            .when(self.inspected.is_some(), |d| d.w_full())
             .flex_none()
             .h_full()
-            .overflow_y_scroll()
             .border_l_1()
             .border_color(hsla(LINE_SOFT))
-            .p(px(16.))
             .flex()
-            .flex_col()
-            .gap(px(10.));
+            .flex_col();
         let header = |name, subtitle| {
             div()
+                .p(px(16.))
+                .flex_none()
                 .flex()
                 .items_start()
                 .justify_between()
@@ -741,11 +803,12 @@ impl Kounter {
                 .read(cx)
                 .delegate()
                 .process(pid)
+                .or_else(|| self.data.processes.iter().find(|p| p.pid == pid))
                 .filter(|p| p.state != b'X')
                 .map(|p| p.name.clone());
             return pane.child(header(
                 name.clone().unwrap_or_else(|| format!("PID {pid}")),
-                if name.is_some() && self.data.detail_pid != Some(pid) {
+                if self.data.detail_pid != Some(pid) {
                     "Loading…".to_owned()
                 } else {
                     "This process has exited.".to_owned()
@@ -797,7 +860,7 @@ impl Kounter {
             .as_ref()
             .map_or(60, |s| (60_000 / s.tick_ms.max(1)) as usize);
         let graph = div()
-            .py(px(8.))
+            .py(px(6.))
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -805,13 +868,20 @@ impl Kounter {
                 div()
                     .flex()
                     .justify_between()
+                    .items_center()
                     .child(label("CPU · last 60 s"))
-                    .child(div().text_size(px(12.)).child(format::percent(d.cpu))),
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(accent()))
+                            .child(format::percent(d.cpu)),
+                    ),
             )
             .child(
-                div().h(px(48.)).child(
+                div().h(px(68.)).child(
                     Graph::new(hsla(accent()))
-                        .fill(0.12)
+                        .fill(0.30)
                         .auto_scale(1.0)
                         .render(d.cpu_history.clone(), slots),
                 ),
@@ -822,48 +892,125 @@ impl Kounter {
             .as_ref()
             .filter(|(p, _)| *p == pid)
             .map(|(_, text)| text.clone());
-        pane.child(header(d.name.clone(), parent))
+        let status = match d.state {
+            b'R' => "Running",
+            b'S' => "Sleeping",
+            b'I' => "Idle",
+            b'T' | b't' => "Stopped",
+            b'Z' => "Zombie",
+            b'D' => "Waiting for I/O",
+            _ => "Other",
+        };
+        let body = div()
+            .id(("inspector-body", pid))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .child(
-                mono()
-                    .text_size(px(12.))
-                    .text_color(hsla(TEXT_2))
-                    .bg(hsla(BG))
-                    .border_1()
-                    .border_color(hsla(INSET_LINE))
-                    .rounded(CONTROL_RADIUS)
-                    .p(px(10.))
-                    .line_height(px(18.))
-                    .child(cmdline),
-            )
-            .child(div().flex().flex_col().children({
-                let mut tiles = tiles.into_iter().map(|t| t.flex_1().flex_basis(px(0.)));
-                std::iter::from_fn(move || {
-                    let first = tiles.next()?;
-                    Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .px(px(16.))
+                    .pb(px(16.))
+                    .gap(px(12.))
+                    .child(
                         div()
                             .flex()
-                            .gap(px(12.))
-                            .border_b_1()
-                            .border_color(hsla(LINE))
-                            .child(first)
-                            .children(tiles.next()),
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().size(px(7.)).rounded_full().bg(hsla(if d.stopped() {
+                                WARM
+                            } else {
+                                OK
+                            })))
+                            .child(label(status).text_color(hsla(TEXT_2)))
+                            .child(label(d.user.clone())),
                     )
-                })
-            }))
-            .child(graph)
-            .child(if own {
-                self.actions(d, cx).into_any_element()
-            } else {
-                label(format!(
-                    "Owned by {}: Kounter only acts on your own processes.",
-                    if d.user.is_empty() {
-                        "another user"
+                    .child(graph)
+                    .child(div().flex().flex_col().children({
+                        let mut tiles = tiles.into_iter().map(|t| t.flex_1().flex_basis(px(0.)));
+                        std::iter::from_fn(move || {
+                            let first = tiles.next()?;
+                            Some(
+                                div()
+                                    .flex()
+                                    .gap(px(12.))
+                                    .border_b_1()
+                                    .border_color(hsla(LINE))
+                                    .child(first)
+                                    .children(tiles.next()),
+                            )
+                        })
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(label("Command"))
+                            .child(
+                                div()
+                                    .id("copy-command")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Copy command")
+                                    .debug_selector(|| "copy command".to_owned())
+                                    .text_size(px(12.))
+                                    .text_color(hsla(link()))
+                                    .cursor_pointer()
+                                    .hover(|d| d.text_color(hsla(TEXT)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(d) =
+                                            this.data.detail.as_ref().filter(|d| d.pid == pid)
+                                        {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                d.cmdline.clone(),
+                                            ));
+                                            this.processes.copied = Some(pid);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .when(!d.cmdline.is_empty(), |d| {
+                                        d.child(if self.processes.copied == Some(pid) {
+                                            "Copied"
+                                        } else {
+                                            "Copy"
+                                        })
+                                    }),
+                            ),
+                    )
+                    .child(
+                        mono()
+                            .text_size(px(12.))
+                            .text_color(hsla(TEXT_2))
+                            .bg(hsla(BG))
+                            .rounded(CONTROL_RADIUS)
+                            .p(px(10.))
+                            .line_height(px(18.))
+                            .child(cmdline),
+                    ),
+            );
+        pane.child(header(d.name.clone(), parent))
+            .child(body)
+            .child(
+                div()
+                    .flex_none()
+                    .p(px(14.))
+                    .border_t_1()
+                    .border_color(hsla(LINE))
+                    .child(if own {
+                        self.actions(d, cx).into_any_element()
                     } else {
-                        &d.user
-                    }
-                ))
-                .into_any_element()
-            })
+                        label(format!(
+                            "Owned by {}: Kounter only acts on your own processes.",
+                            if d.user.is_empty() {
+                                "another user"
+                            } else {
+                                &d.user
+                            }
+                        ))
+                        .into_any_element()
+                    }),
+            )
             .when_some(notice, |p, text| {
                 p.child(label(text).text_color(hsla(DANGER_TEXT)))
             })
@@ -1001,6 +1148,12 @@ impl Kounter {
     }
 
     fn close_details(&mut self, cx: &mut Context<Self>) {
+        if self.inspected.take().is_some() {
+            self._detail = None;
+            self.processes.pane = Pane::Buttons;
+            cx.notify();
+            return;
+        }
         self.table.update(cx, |t, cx| {
             t.delegate_mut().selected = None;
             t.clear_selection(cx);
@@ -1023,7 +1176,7 @@ impl Kounter {
             .data
             .detail
             .as_ref()
-            .filter(|d| Some(d.pid) == self.table.read(cx).delegate().selected)
+            .filter(|d| Some(d.pid) == self.selected_process(cx))
         else {
             return false;
         };

@@ -51,16 +51,22 @@ Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
 ## Features
 
 - **Overview** compares CPU and GPU load, memory, disk and network activity over the
-  same minute, five minutes or hour. Click a graph to open its page.
+  same minute, five minutes or hour. Move across a graph to compare readings at the
+  same instant. Click a metric name to open its page.
+- **Investigate a spike** by clicking the graph. While Overview is open, Kounter
+  remembers up to one minute of the selected process ranking in memory. Pinned
+  rankings are read-only. Press Escape to return to live readings.
+- **Top processes** ranks by CPU, memory, GPU or disk. Select a live row to inspect
+  it alongside the graphs. View all opens the full list sorted by that metric.
 - **Hardware pages** show more detail for each part of the machine.
-  - **CPU:** load, clock, temperature, load average, uptime, and a graph per thread.
+  - **CPU** shows load, clock, temperature, load average and a graph per thread.
   - **Memory:** what's used, cached and free, and swap.
   - **GPU:** load, video memory, temperature, power and clock.
   - **Disks:** each drive's reads, writes and how busy it is, and how full each
     filesystem is.
   - **Network:** each interface's traffic, totals and addresses.
-  - **Sensors:** every temperature, fan, power and voltage reading the kernel offers, with
-    its recent history.
+  - **Sensors** groups readings by chip. Filter by temperature, fan speed, power,
+    voltage or current to compare devices.
 - **A Processes screen:** tree, flat and per-app views, filters, a details pane, and
   suspend, priority and end-process actions. Select a row to open its details. Close the
   pane with the × button or Escape to give the table the full width again.
@@ -137,8 +143,9 @@ to add the service, the desktop entries and the panel widget.
   CPU, and whether memory, GPU and network show their second bar.
 - **Tray icons:** start **Kounter Tray Icons** from the launcher.
   `kounter-tray --only cpu,gpu` shows fewer icons.
-- **Keys:** `/` focuses the process filter. On the Processes screen, `Delete` asks to end
-  the selected process, `Enter` confirms and `Escape` backs out.
+- Press `/` or `Ctrl+F` to find a process, or `Ctrl+1` through `Ctrl+8` to switch tabs.
+  On Overview, `Space` pauses or resumes the graphs. In process details, `Delete` asks
+  to end the selected process, `Enter` confirms and `Escape` backs out.
 
 Settings are in `~/.config/kounter/`. The fastest your network has gone is in
 `~/.local/state/kounter/`.

@@ -247,7 +247,7 @@ def cpu_seconds(pid):
 
 def processes_tests(app, coll):
     f = window()["f"]
-    move_to(f["x"] + 58, f["y"] + 135)  # "Processes" in the sidebar
+    move_to(f["x"] + 170, f["y"] + 68)  # Processes tab
     click()
     pump(1500)
     # A process of our own to find and end: a copy of sleep with a name nothing else has.
@@ -262,7 +262,7 @@ def processes_tests(app, coll):
         for k in token:
             key(k)
         pump(2500)  # the next tick brings the filtered list
-        move_to(f["x"] + 200, f["y"] + 166)  # the first row
+        move_to(f["x"] + 200, f["y"] + 192)  # the first row
         click()
         pump(800)
         print(f"      selected: {screenshot('processes.png')}")
@@ -294,7 +294,7 @@ def processes_tests(app, coll):
         a1, c1 = cpu_seconds(app.pid), cpu_seconds(coll.pid)
         print(f"      Processes screen, 30 s: app {100 * (a1 - a0) / 30:.2f}% of a core, "
               f"collector {100 * (c1 - c0) / 30:.2f}%")
-    move_to(f["x"] + 42, f["y"] + TITLE_Y)  # the back arrow
+    move_to(f["x"] + 60, f["y"] + 68)  # Overview tab
     click()
     pump(500)
 

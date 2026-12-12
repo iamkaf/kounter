@@ -20,7 +20,8 @@ const TICKS: [(u32, &str); 5] = [
 impl Kounter {
     pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         kit::page()
-            .max_w(px(760.))
+            .max_w(px(820.))
+            .mx_auto()
             .child(kit::page_head(
                 "Settings",
                 "Changes are saved automatically",
@@ -28,6 +29,7 @@ impl Kounter {
             ))
             .child(self.rate_card(cx))
             .child(self.accent_card(cx))
+            .child(shortcuts())
             .child(about_card())
     }
 
@@ -167,6 +169,30 @@ fn section(title: &'static str, subtitle: &'static str) -> gpui::Div {
         .gap(px(14.))
         .p(px(16.))
         .child(card_title(title, subtitle))
+}
+
+fn shortcuts() -> gpui::Div {
+    section("Keyboard shortcuts", "").children(
+        [
+            (
+                "Ctrl + 1–8",
+                "Switch tabs in order, from Overview to Sensors",
+            ),
+            ("/  or  Ctrl + F", "Find a process"),
+            ("Space", "Pause or resume the activity graphs"),
+            ("Delete", "Ask to end the selected process"),
+            ("Escape", "Cancel, close details or return to live graphs"),
+        ]
+        .map(|(key, action)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .text_size(px(13.))
+                .child(mono().w(px(140.)).text_color(hsla(link())).child(key))
+                .child(action)
+        }),
+    )
 }
 
 fn about_card() -> impl IntoElement {

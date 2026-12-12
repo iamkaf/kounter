@@ -130,8 +130,8 @@ impl Graph {
         }
     }
 
-    /// Screen positions of the samples. When there are more samples than about one per two
-    /// pixels, neighbours are averaged so the path stays short.
+    /// Keep extrema in time order when zoomed out. A one-tick spike must stay
+    /// visible even when several seconds share a pixel.
     fn points(&self, bounds: Bounds<Pixels>, values: &[f32], slots: usize) -> Vec<Point<Pixels>> {
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
@@ -157,19 +157,40 @@ impl Graph {
             bounds.top() + px(inset + (height - 2.0 * inset) * (1.0 - t))
         };
         let step = width / (slots - 1) as f32;
-        let bucket = ((2.0 / step).ceil() as usize).max(1);
-        // The newest sample sits on the right edge; earlier ones step left from there.
+        let bucket = if step >= 1. {
+            1
+        } else {
+            (3. / step).ceil() as usize
+        };
         let first_slot = slots - values.len();
-        let mut out = Vec::with_capacity(values.len() / bucket + 1);
-        let mut i = 0;
-        while i < values.len() {
-            let end = (i + bucket).min(values.len());
-            let chunk = &values[i..end];
-            let avg = chunk.iter().sum::<f32>() / chunk.len() as f32;
-            let slot = (first_slot + end - 1) as f32;
-            out.push(point(bounds.left() + px(slot * step), y(avg)));
-            i = end;
+        let at = |i: usize| {
+            point(
+                bounds.left() + px((first_slot + i) as f32 * step),
+                y(values[i]),
+            )
+        };
+        if bucket == 1 || values.len() < 3 {
+            return (0..values.len()).map(at).collect();
         }
+        let mut out = Vec::with_capacity(values.len() / bucket * 2 + 4);
+        out.push(at(0));
+        for start in (1..values.len() - 1).step_by(bucket) {
+            let mut lo = start;
+            let mut hi = start;
+            for i in start + 1..start.saturating_add(bucket).min(values.len() - 1) {
+                if values[i] < values[lo] {
+                    lo = i;
+                }
+                if values[i] > values[hi] {
+                    hi = i;
+                }
+            }
+            out.push(at(lo.min(hi)));
+            if lo != hi {
+                out.push(at(lo.max(hi)));
+            }
+        }
+        out.push(at(values.len() - 1));
         out
     }
 }
@@ -227,10 +248,17 @@ mod tests {
     }
 
     #[test]
-    fn dense_samples_are_averaged() {
+    fn dense_samples_keep_peaks_and_endpoints() {
         let g = Graph::new(gpui::black()).line_width(0.0);
-        let values = vec![10.0; 3600];
+        let mut values = vec![10.0; 3600];
+        values[514] = 100.;
+        values[515] = 0.;
         let pts = g.points(bounds(600., 100.), &values, 3600);
+        assert_eq!(pts[0], point(px(0.), px(90.)));
+        assert!(
+            pts.windows(2)
+                .any(|pair| pair[0].y == px(0.) && pair[1].y == px(100.))
+        );
         assert!(pts.len() <= 301, "{} points", pts.len());
         assert_eq!(pts.last().map(|p| p.x), Some(px(600.)));
     }

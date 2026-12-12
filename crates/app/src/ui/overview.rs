@@ -1,351 +1,580 @@
-//! Overview puts the CPU and GPU histories on the same scale and time range.
-
-use super::kit::{self, DASH, Line, Scale, card, label};
-use super::{Column, Kounter, Page};
-use crate::client::{Gpu, Series, Summary};
-use crate::format;
-use crate::theme::*;
+//! Synchronized history tracks. The cursor addresses a sample counting back from the right.
+use super::{
+    Kounter, Page,
+    kit::{self, DASH},
+};
+use crate::{
+    client::Data,
+    format,
+    graph::{Graph, nice_max},
+    theme::*,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled, div, px,
+    Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px, relative,
 };
 use gpui_component::{Icon, IconName, Sizable as _};
+use kounter_proto::ProcessInfo;
+use std::{cell::Cell, collections::VecDeque, rc::Rc};
+
+#[derive(Default)]
+pub(super) struct HistoryView {
+    pub(super) frozen: Option<Box<Data>>,
+    pub(super) cursor: Option<usize>,
+    pub(super) pinned: Option<usize>,
+    // Only rankings returned for actual ticks on this page, never a guessed
+    // ranking derived by sorting the top N of a different metric.
+    samples: VecDeque<(u64, Vec<ProcessInfo>)>,
+    tick: Option<u32>,
+}
+
+impl HistoryView {
+    pub(super) fn record(&mut self, data: &Data) {
+        if self.frozen.is_some() {
+            return;
+        }
+        let Some(seq) = data.last_seq() else { return };
+        if data.last_tick() != self.tick || self.samples.back().is_some_and(|(last, _)| seq < *last)
+        {
+            self.samples.clear();
+        }
+        self.tick = data.last_tick();
+        if self.samples.back().is_some_and(|(last, _)| seq == *last) {
+            return;
+        }
+        let count = data.samples(60).min(240) as u64;
+        while self
+            .samples
+            .front()
+            .is_some_and(|(first, _)| seq - first >= count)
+        {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((
+            seq,
+            data.processes
+                .iter()
+                .take(super::TOP_ROWS as usize)
+                .cloned()
+                .collect(),
+        ));
+    }
+
+    pub(super) fn recording(&self) -> Option<&[ProcessInfo]> {
+        let frozen = self.frozen.as_ref()?;
+        let offset = self.cursor.or(self.pinned).unwrap_or(0);
+        if offset == 0 {
+            return Some(&frozen.processes);
+        }
+        let seq = frozen.last_seq()?.checked_sub(offset as u64)?;
+        self.samples
+            .iter()
+            .rev()
+            .find(|(i, _)| *i == seq)
+            .map(|(_, list)| list.as_slice())
+    }
+
+    fn snapshot(&mut self, data: &Data) {
+        if self.frozen.is_none() {
+            self.frozen = Some(Box::new(Data {
+                summary: data.summary.clone(),
+                cpu: data.cpu.clone(),
+                mem: data.mem.clone(),
+                gpu: data.gpu.clone(),
+                disk_read: data.disk_read.clone(),
+                disk_write: data.disk_write.clone(),
+                net_down: data.net_down.clone(),
+                net_up: data.net_up.clone(),
+                processes: data.processes.clone(),
+                ..Data::default()
+            }));
+        }
+    }
+}
 
 impl Kounter {
-    pub(super) fn overview(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let d = &self.data;
-        let s = d.summary.as_ref();
-        let slots = self.range_slots();
-        let mut subtitle = Vec::new();
-        if let Some(seconds) = s.and_then(|s| s.uptime) {
-            subtitle.push(format!("Up for {}", kit::uptime(seconds)));
-        }
-        if let Some(count) = s.and_then(|s| s.processes) {
-            subtitle.push(format!("{count} processes"));
-        }
-        if let Some(count) = s.and_then(|s| s.threads) {
-            subtitle.push(format!("{} threads", format::grouped(count.into())));
-        }
+    fn pause_history(&mut self) {
+        self.history.snapshot(&self.data);
+        self.inspected = None;
+        self._detail = None;
+        self.processes.pane = super::Pane::Buttons;
+    }
 
-        let cpu = self
-            .panel(Page::Cpu, cx)
-            .flex_grow(1.25)
-            .child(metric_head(
-                Page::Cpu,
-                accent(),
-                s.map(|s| s.cpu),
-                s.map(cpu_subtitle).unwrap_or_default(),
-            ))
-            .child(kit::chart(
-                vec![Line::main(accent(), d.cpu.last(slots))],
-                slots,
-                Scale::Percent,
-                118.,
-            ))
+    pub(super) fn toggle_history(&mut self, cx: &mut Context<Self>) {
+        if self.history.frozen.take().is_none() && self.data.summary.is_some() {
+            self.pause_history();
+        }
+        self.history.pinned = None;
+        self.history.cursor = None;
+        cx.notify();
+    }
+
+    pub(super) fn overview(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let d = self.history.frozen.as_deref().unwrap_or(&self.data);
+        let paused = self.history.frozen.is_some();
+        let compact = window.viewport_size().height < px(760.);
+        let s = d.summary.as_ref();
+        let slots = d.samples(self.range.seconds()).max(2);
+        let offset = self
+            .history
+            .cursor
+            .or(self.history.pinned)
+            .map(|i| i.min(slots - 1));
+        let tick = d.last_tick().unwrap_or(1000);
+        let label_width = if window.viewport_size().width < px(1100.) {
+            160.
+        } else {
+            192.
+        };
+        let heading = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(12.))
+            .h(px(if compact { 54. } else { 68. }))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(label("Load by thread (%)"))
-                    .child(heat_grid(&d.threads)),
-            );
-        let processors =
-            div()
-                .flex()
-                .gap(GAP)
-                .child(cpu)
-                .when_some(s.and_then(|s| s.gpu.as_ref()), |row, g| {
-                    let mut model = format::gpu_model(&g.name);
-                    if let Some(t) = g.temp {
-                        model.push_str(&format!(" · {t:.0} °C"));
-                    }
-                    if !g.source.is_empty() {
-                        model.push_str(&format!(" · {}", g.source));
-                    }
-                    row.child(
-                        self.panel(Page::Gpu, cx)
-                            .child(metric_head(Page::Gpu, ACCENT_GPU, Some(g.load), model))
-                            .child(kit::chart(
-                                vec![Line::main(ACCENT_GPU, d.gpu.last(slots))],
-                                slots,
-                                Scale::Percent,
-                                118.,
-                            ))
-                            .child(gpu_readings(g)),
-                    )
-                });
-
-        let memory = self
-            .panel(Page::Memory, cx)
-            .child(summary_head(
-                Page::Memory,
-                ACCENT_MEMORY,
-                s.map(|s| format!("{} GiB", format::gib(s.mem_used))),
-            ))
-            .child(kit::spark(
-                ACCENT_MEMORY,
-                d.mem.last(slots),
-                slots,
-                Scale::Percent,
-                38.,
-            ))
+                    .text_size(px(21.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Activity"),
+            )
             .child(
-                label(
-                    s.map(|s| {
-                        let total = format::bytes(s.mem_total);
-                        if s.swap_total > 0 {
-                            format!("{total} total  ·  {} swap used", format::bytes(s.swap_used))
+                kit::label(match offset {
+                    Some(i) => {
+                        let ms = i as u32 * tick;
+                        if ms >= 60_000 {
+                            format!("−{}m {:02}s", ms / 60_000, ms / 1000 % 60)
+                        } else if ms.is_multiple_of(1000) {
+                            format!("−{}s", ms / 1000)
                         } else {
-                            format!("{total} total")
+                            format!("−{:.2}s", ms as f32 / 1000.)
+                        }
+                    }
+                    _ if paused => "Paused".into(),
+                    _ if s.is_some() => "Click a graph to pin".to_owned(),
+                    _ => String::new(),
+                })
+                .text_color(hsla(if paused { WARM } else { TEXT_2 })),
+            )
+            .child(div().flex_1())
+            .child(self.range_picker(cx))
+            .child(
+                div()
+                    .id("pause-history")
+                    .debug_selector(move || {
+                        if paused {
+                            "resume history".to_owned()
+                        } else {
+                            "pause history".to_owned()
                         }
                     })
-                    .unwrap_or_default(),
-                )
-                .truncate(),
-            );
-        let mut transfer =
-            |page,
-             color,
-             floor,
-             (first, rate, history): (&str, Option<f64>, &Series),
-             (other, rate2, history2): (&str, Option<f64>, &Series)| {
-                self.panel(page, cx)
-                    .child(summary_head(page, color, rate.map(format::rate)))
-                    .child(kit::duo(
-                        (color, history.last(slots)),
-                        (second(color), history2.last(slots)),
-                        slots,
-                        floor,
-                        38.,
-                    ))
-                    .child(
-                        label(format!(
-                            "{first}  ·  {} {other}",
-                            rate2.map_or(DASH.to_owned(), format::rate)
-                        ))
-                        .truncate(),
-                    )
-            };
-        let disk = transfer(
-            Page::Disks,
-            ACCENT_DISK,
-            100_000.,
-            ("Read", s.and_then(|s| s.disk_read), &d.disk_read),
-            ("write", s.and_then(|s| s.disk_write), &d.disk_write),
-        );
-        let network = transfer(
-            Page::Network,
-            ACCENT_NETWORK,
-            16_000.,
-            ("Download", s.and_then(|s| s.net_down), &d.net_down),
-            ("upload", s.and_then(|s| s.net_up), &d.net_up),
-        );
-        kit::page()
-            .child(kit::page_head(
-                "Overview",
-                subtitle.join("  ·  "),
-                Some(self.range_picker(cx).into_any_element()),
-            ))
-            .child(processors)
-            .child(
-                div()
+                    .role(gpui::Role::Button)
+                    .aria_label(if paused {
+                        "Resume graphs"
+                    } else {
+                        "Pause graphs"
+                    })
+                    .aria_toggled(paused.into())
+                    .cursor_pointer()
                     .flex()
-                    .gap(GAP)
-                    .child(memory)
-                    .child(disk)
-                    .child(network),
-            )
-            .child(self.top_processes("Top processes", Column::Cpu, cx))
-    }
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .h(px(32.))
+                    .w(px(89.))
+                    .rounded(CONTROL_RADIUS)
+                    .bg(hsla(if paused { TRACK } else { SURFACE_2 }))
+                    .hover(|s| s.bg(hsla(KBD_LINE)))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx)))
+                    .child(
+                        Icon::new(if paused {
+                            super::Lucide::Play
+                        } else {
+                            super::Lucide::Pause
+                        })
+                        .with_size(px(14.)),
+                    )
+                    .child(if paused { "Resume" } else { "Pause" }),
+            );
 
-    fn panel(&self, page: Page, cx: &mut Context<Self>) -> Stateful<Div> {
-        card()
-            .id(SharedString::from(format!("stat {}", page.label())))
-            .role(gpui::Role::Button)
-            .aria_label(page.label())
-            .debug_selector(move || format!("stat {}", page.label()))
-            .flex_1()
-            .flex_basis(px(0.))
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(if matches!(page, Page::Cpu | Page::Gpu) {
-                18.
+        let mut tracks = Vec::new();
+        for page in [
+            Page::Cpu,
+            Page::Memory,
+            Page::Gpu,
+            Page::Disks,
+            Page::Network,
+        ] {
+            let gpu = s.and_then(|s| s.gpu.as_ref());
+            if page == Page::Gpu && s.is_some() && gpu.is_none() {
+                continue;
+            }
+            let (color, values, other) = match page {
+                Page::Cpu => (accent(), &d.cpu, None),
+                Page::Memory => (ACCENT_MEMORY, &d.mem, None),
+                Page::Gpu => (ACCENT_GPU, &d.gpu, None),
+                Page::Disks => (ACCENT_DISK, &d.disk_read, Some(&d.disk_write)),
+                Page::Network => (ACCENT_NETWORK, &d.net_down, Some(&d.net_up)),
+                _ => unreachable!(),
+            };
+            let values = values.last(slots);
+            let other = other.map(|v| v.last(slots));
+            let sample = |values: &[f32]| {
+                values
+                    .iter()
+                    .rev()
+                    .nth(offset.unwrap_or(0))
+                    .copied()
+                    .map(f64::from)
+            };
+            let reading = |current: Option<f64>| {
+                if offset.is_some() {
+                    sample(&values)
+                } else {
+                    current
+                }
+            };
+            let pct = |v: Option<f64>| v.map_or_else(|| DASH.to_owned(), format::percent);
+            let (value, note) = match page {
+                Page::Cpu => (
+                    pct(reading(s.map(|s| s.cpu))),
+                    if offset.is_some() {
+                        "CPU usage".to_owned()
+                    } else {
+                        [
+                            s.and_then(|s| s.freq_mhz).map(format::ghz),
+                            s.and_then(|s| s.cpu_temp).map(|t| format!("{t:.0} °C")),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join("  ·  ")
+                    },
+                ),
+                Page::Memory => {
+                    let used = reading(s.map(|s| s.mem_percent()));
+                    (
+                        pct(used),
+                        s.zip(used).map_or_else(String::new, |(s, v)| {
+                            format!(
+                                "{} / {}",
+                                format::gib((v * s.mem_total as f64 / 100.) as u64),
+                                format::bytes(s.mem_total)
+                            )
+                        }),
+                    )
+                }
+                Page::Gpu => (
+                    pct(reading(gpu.map(|g| g.load))),
+                    if offset.is_some() {
+                        "GPU usage".to_owned()
+                    } else {
+                        [
+                            gpu.and_then(|g| g.power).map(|p| format!("{p:.0} W")),
+                            gpu.and_then(|g| g.temp).map(|t| format!("{t:.0} °C")),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join("  ·  ")
+                    },
+                ),
+                _ => {
+                    let (a, b, verb) = if page == Page::Disks {
+                        (
+                            s.and_then(|s| s.disk_read),
+                            s.and_then(|s| s.disk_write),
+                            "Write",
+                        )
+                    } else {
+                        (s.and_then(|s| s.net_down), s.and_then(|s| s.net_up), "Up")
+                    };
+                    let b = if offset.is_some() {
+                        other.as_deref().and_then(sample)
+                    } else {
+                        b
+                    };
+                    let rate = |v: Option<f64>| v.map_or_else(|| DASH.to_owned(), format::rate);
+                    (rate(reading(a)), format!("{verb}   {}", rate(b)))
+                }
+            };
+            let max = if let Some(second) = &other {
+                nice_max(
+                    values.iter().chain(second).copied(),
+                    if page == Page::Network {
+                        16_000.
+                    } else {
+                        100_000.
+                    },
+                )
             } else {
-                10.
-            }))
-            .p(px(16.))
-            .cursor_pointer()
-            .hover(|s| s.border_color(hsla(MUTED)))
-            .on_click(cx.listener(move |this, _, window, cx| this.go(page, window, cx)))
-    }
-}
-
-fn metric_name(page: Page, color: u32) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(
-            Icon::new(page.icon())
-                .with_size(px(18.))
-                .text_color(hsla(color)),
-        )
-        .child(
-            div()
-                .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(page.label()),
-        )
-        .child(
-            Icon::new(IconName::ChevronRight)
-                .with_size(px(13.))
-                .text_color(hsla(MUTED)),
-        )
-}
-
-fn metric_head(page: Page, color: u32, load: Option<f64>, model: String) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.))
-        .child(
-            div()
+                100.
+            };
+            let name = match page {
+                Page::Disks => "Disk read",
+                Page::Network => "Download",
+                _ => page.label(),
+            };
+            let title = div()
+                .id(("track", page as usize))
+                .role(gpui::Role::Button)
+                .aria_label(page.label())
+                .debug_selector(move || format!("stat {}", page.label()))
+                .h_full()
+                .w(px(label_width))
+                .flex_none()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .justify_center()
+                .gap(px(if compact { 1. } else { 5. }))
+                .cursor_pointer()
+                .hover(|s| s.text_color(hsla(color)))
+                .on_click(cx.listener(move |this, _, w, cx| this.go(page, w, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(7.))
+                        .items_center()
+                        .text_color(hsla(color))
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(Icon::new(page.icon()).with_size(px(16.)))
+                        .child(name)
+                        .child(
+                            Icon::new(IconName::ChevronRight)
+                                .with_size(px(13.))
+                                .text_color(hsla(MUTED)),
+                        ),
+                )
+                .child(reading_label(value, compact))
+                .child(kit::label(note).truncate());
+            let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+            let area = bounds.clone();
+            let sample_at = move |x: Pixels| {
+                let b = area.get();
+                let frac = f32::from(x - b.left()) / f32::from(b.size.width).max(1.);
+                ((1. - frac.clamp(0., 1.)) * (slots - 1) as f32).round() as usize
+            };
+            let hover = sample_at.clone();
+            let marker = offset.unwrap_or(0);
+            let x = 1. - marker as f32 / (slots - 1) as f32;
+            let y = sample(&values).map(|v| 1. - (v as f32 / max).clamp(0., 1.));
+            let layer = |v, c, fill, w| {
+                div().absolute().inset_0().child(
+                    Graph::new(hsla(c))
+                        .max(max)
+                        .line_width(w)
+                        .fill(fill)
+                        .render(v, slots),
+                )
+            };
+            let plot = div()
+                .id(("plot", page as usize))
+                .debug_selector(move || format!("plot {}", page.label()))
+                .relative()
+                .flex_1()
+                .h_full()
                 .min_w_0()
-                .child(metric_name(page, color))
-                .child(label(model).font_features(kit::words()).truncate()),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(30.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(hsla(color))
-                .child(load.map_or(DASH.to_owned(), |v| format!("{v:.0}%"))),
-        )
-}
-
-fn summary_head(page: Page, color: u32, value: Option<String>) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .child(metric_name(page, color))
-        .child(
-            div()
-                .text_size(px(18.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(value.unwrap_or_else(|| DASH.to_owned())),
-        )
-}
-
-fn gpu_readings(g: &Gpu) -> Div {
-    let vram = g.mem_used.zip(g.mem_total).filter(|(_, total)| *total > 0);
-    let memory = vram.map_or(DASH.to_owned(), |(used, total)| {
-        format!("{} of {}", format::gib(used), format::bytes(total))
-    });
-    let power = g.power.map(|p| match g.power_limit {
-        Some(limit) => format!("{p:.0} / {limit:.0} W"),
-        None => format!("{p:.0} W"),
-    });
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .justify_between()
-                .child(label("Video memory"))
-                .child(label(memory).text_color(hsla(TEXT))),
-        )
-        .child(kit::meter(
-            vram.map_or(0., |(u, t)| kit::share(u, t)),
-            ACCENT_GPU,
-            5.,
-        ))
-        .child(
-            div()
-                .flex()
-                .justify_between()
-                .child(reading("Clock", g.clock_mhz.map(|v| format!("{v:.0} MHz"))))
-                .child(reading("Power", power))
-                .child(reading("Fan", g.fan.map(|v| format!("{v:.0}%"))))
-                .child(reading("Encoder", g.encoder.map(|v| format!("{v:.0}%")))),
-        )
-}
-
-fn reading(name: &'static str, value: Option<String>) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(label(name))
-        .child(
-            div()
-                .text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .child(value.unwrap_or_else(|| DASH.to_owned())),
-        )
-}
-
-pub(super) fn cpu_subtitle(s: &Summary) -> String {
-    let mut parts = Vec::with_capacity(4);
-    if let Some(model) = &s.cpu_model {
-        parts.push(format::cpu_model(model));
+                .cursor_crosshair()
+                .on_mouse_move(
+                    cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                        if this.history.pinned.is_some() {
+                            return;
+                        }
+                        let i = hover(event.position.x);
+                        if this.history.cursor != Some(i) {
+                            this.history.cursor = Some(i);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                    if this.data.summary.is_none() {
+                        return;
+                    }
+                    this.pause_history();
+                    this.history.pinned = Some(sample_at(event.position().x));
+                    this.history.cursor = None;
+                    cx.notify();
+                }))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if !hovered && this.history.cursor.take().is_some() {
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    canvas(
+                        move |b, _, _| bounds.set(b),
+                        |b, (), window, _| kit::paint_grid(b, window),
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+                .child(layer(values, color, 0.35, 2.))
+                .when_some(other, |d, v| d.child(layer(v, second(color), 0., 1.5)))
+                .when(offset.is_some(), |d| {
+                    d.child(
+                        div()
+                            .debug_selector(move || {
+                                if page == Page::Cpu {
+                                    "history cursor".to_owned()
+                                } else {
+                                    format!("cursor {}", page.label())
+                                }
+                            })
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative(x))
+                            .w(px(1.))
+                            .bg(hsla(MUTED)),
+                    )
+                })
+                .when_some(y, |d, y| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(relative(x))
+                            .top(relative(y))
+                            .mt(px(-4.))
+                            .ml(px(-4.))
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(hsla(color))
+                            .border_1()
+                            .border_color(hsla(BG)),
+                    )
+                })
+                .child(
+                    kit::label(
+                        if max == 100. && !matches!(page, Page::Disks | Page::Network) {
+                            "100%".to_owned()
+                        } else {
+                            format::rate(max.into()).replace(".0 ", " ")
+                        },
+                    )
+                    .absolute()
+                    .right(px(5.))
+                    .top(px(3.))
+                    .px(px(3.))
+                    .bg(alpha(BG, 0.78))
+                    .rounded(px(2.))
+                    .text_size(px(11.)),
+                );
+            tracks.push(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .border_t_1()
+                    .border_color(hsla(LINE))
+                    .flex()
+                    .items_center()
+                    .child(title)
+                    .child(
+                        div()
+                            .h_full()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .py(px(if compact { 9. } else { 17. }))
+                            .child(plot),
+                    ),
+            );
+        }
+        let step = self.range.seconds() / 6;
+        let axis = div()
+            .flex()
+            .ml(px(label_width))
+            .justify_between()
+            .h(px(30.))
+            .flex_none()
+            .children((0..=6).rev().map(|i| {
+                kit::label(if i == 0 {
+                    if paused { "End".into() } else { "Now".into() }
+                } else {
+                    let t = i * step;
+                    if step >= 60 {
+                        format!("−{}m", t / 60)
+                    } else if t >= 60 {
+                        format!("−{}:{:02}", t / 60, t % 60)
+                    } else {
+                        format!("−{t}s")
+                    }
+                })
+            }));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .px(px(26.))
+            .child(heading)
+            .children(tracks)
+            .child(axis)
     }
-    match s.cpu_cores {
-        Some(cores) => parts.push(format!("{cores} cores, {} threads", s.cpu_threads)),
-        None => parts.push(format!("{} threads", s.cpu_threads)),
-    }
-    if let Some(f) = s.freq_max_mhz {
-        parts.push(format::ghz(f));
-    }
-    if let Some(t) = s.cpu_temp {
-        parts.push(format!("{t:.0} °C"));
-    }
-    parts.join(" · ")
 }
 
-/// One tile per hardware thread, shaded by load.
-pub(super) fn heat_grid(loads: &[f64]) -> impl IntoElement {
-    let n = loads.len();
-    let columns = match n {
-        0..=12 => n.max(1),
-        13..=32 => n.div_ceil(2),
-        _ => 16,
+fn reading_label(value: String, compact: bool) -> Div {
+    let (number, unit) = if let Some(n) = value.strip_suffix('%') {
+        (n, "%")
+    } else {
+        value.split_once(' ').unwrap_or((&value, ""))
     };
     div()
         .flex()
-        .flex_col()
-        .gap(px(4.))
-        .children(loads.chunks(columns).map(|chunk| {
+        .items_baseline()
+        .gap(px(if unit == "%" { 2. } else { 6. }))
+        .text_size(px(if compact { 23. } else { 31. }))
+        .line_height(px(if compact { 28. } else { 38. }))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(number.to_owned())
+        .child(
             div()
-                .flex()
-                .gap(px(4.))
-                .children(chunk.iter().map(|&load| {
-                    let a = 0.08 + (load / 100.0).clamp(0.0, 1.0) as f32 * 0.87;
-                    div()
-                        .flex_1()
-                        .h(px(23.))
-                        .rounded(px(3.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .bg(alpha(accent(), a))
-                        .text_color(hsla(if a > 0.55 { BG } else { TEXT_2 }))
-                        .child(format!("{load:.0}"))
-                }))
-                // Keep a short last row's tiles the same width as the others.
-                .children((chunk.len()..columns).map(|_| div().flex_1()))
-        }))
+                .text_color(hsla(TEXT_2))
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(if compact { 14. } else { 17. }))
+                .child(unit.to_owned()),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::Summary;
+    #[test]
+    fn ranking_matches_exact_ticks_and_survives_pause() {
+        let mut h = HistoryView::default();
+        let mut d = Data::default();
+        for seq in (1..=300).filter(|i| *i != 280) {
+            d.summary = Some(Summary {
+                seq,
+                tick_ms: 250,
+                ..Default::default()
+            });
+            h.record(&d);
+        }
+        assert_eq!(h.samples.front().unwrap().0, 61);
+        h.snapshot(&d);
+        h.pinned = Some(20);
+        assert!(h.recording().is_none());
+        h.pinned = Some(19);
+        assert!(h.recording().is_some());
+        d.summary = Some(Summary {
+            seq: 501,
+            tick_ms: 1000,
+            ..Default::default()
+        });
+        h.record(&d);
+        assert!(h.recording().is_some());
+        h.frozen = None;
+        h.record(&d);
+        assert_eq!(h.samples.len(), 1);
+    }
 }

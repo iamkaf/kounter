@@ -463,6 +463,17 @@ pub struct Update {
     sensors: Option<Vec<SensorInfo>>,
 }
 
+impl Update {
+    pub(crate) fn has_processes(&self) -> bool {
+        self.processes.is_some()
+    }
+
+    pub(crate) fn discard_processes(&mut self) {
+        self.processes = None;
+        self.detail = None;
+    }
+}
+
 /// The collector's hour of each graphed metric.
 #[derive(Debug, Default)]
 struct History {

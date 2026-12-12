@@ -138,6 +138,8 @@ gpui_kit_assets::icon_assets!(
     Icons,
     [
         ListTree,
+        Play,
+        Pause,
         Gpu,
         Thermometer,
         Fan,

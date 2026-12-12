@@ -28,11 +28,7 @@ pub fn words() -> FontFeatures {
 }
 
 pub fn card() -> Div {
-    div()
-        .bg(hsla(SURFACE))
-        .border_1()
-        .border_color(hsla(LINE))
-        .rounded(CARD_RADIUS)
+    div().bg(hsla(SURFACE)).rounded(CARD_RADIUS)
 }
 
 pub fn label(text: impl Into<SharedString>) -> Div {
@@ -54,6 +50,7 @@ pub fn card_title(title: impl Into<SharedString>, subtitle: impl Into<SharedStri
             div()
                 .text_size(px(16.))
                 .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
                 .child(title.into()),
         )
         .when(!subtitle.is_empty(), |d| {
@@ -132,7 +129,7 @@ pub fn tile(
         .child(label(name))
         .child(
             div()
-                .text_size(px(20.))
+                .text_size(px(23.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .line_height(px(26.))
                 .truncate()
@@ -143,28 +140,51 @@ pub fn tile(
 
 /// A row of tiles that share the width.
 pub fn tiles(tiles: impl IntoIterator<Item = Div>) -> Div {
-    card().flex().py(px(4.)).children(
-        tiles
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| t.when(i > 0, |d| d.border_l_1().border_color(hsla(LINE)))),
-    )
+    div()
+        .border_y_1()
+        .border_color(hsla(LINE))
+        .flex()
+        .py(px(4.))
+        .children(
+            tiles
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| t.when(i > 0, |d| d.border_l_1().border_color(hsla(LINE)))),
+        )
 }
 
 /// A thin horizontal bar, `frac` (0 to 1) of it filled.
-pub fn meter(frac: f32, color: u32, height: f32) -> Div {
-    div()
-        .h(px(height))
-        .w_full()
-        .rounded(px(height / 2.))
-        .bg(hsla(TRACK))
-        .child(
-            div()
-                .h_full()
-                .rounded(px(height / 2.))
-                .bg(hsla(color))
-                .w(relative(frac.clamp(0.0, 1.0))),
-        )
+pub fn meter(frac: f32, color: u32, height: f32) -> impl IntoElement + Styled {
+    // One layout node per meter, even when the table shows hundreds of them.
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let radius = px(height / 2.);
+            window.paint_quad(gpui::fill(bounds, hsla(TRACK)).corner_radii(radius));
+            if frac > 0. {
+                let mut bar = bounds;
+                bar.size.width *= frac.min(1.);
+                window.paint_quad(gpui::fill(bar, hsla(color)).corner_radii(radius));
+            }
+        },
+    )
+    .h(px(height))
+    .w_full()
+}
+
+pub fn paint_grid(bounds: gpui::Bounds<gpui::Pixels>, window: &mut gpui::Window) {
+    for i in 0..=6 {
+        let mut line = bounds;
+        line.origin.x += line.size.width * (i as f32 / 6.);
+        line.size.width = px(1.);
+        window.paint_quad(gpui::fill(line, hsla(GRID)));
+    }
+    for f in [0., 0.5, 1.] {
+        let mut line = bounds;
+        line.origin.y += line.size.height * f;
+        line.size.height = px(1.);
+        window.paint_quad(gpui::fill(line, hsla(GRID)));
+    }
 }
 
 /// A bar split into parts, each `(share, color)`; whatever the shares leave is track.
@@ -274,23 +294,12 @@ pub fn chart(lines: Vec<Line>, slots: usize, scale: Scale, height: f32) -> Div {
         .child(at(tick(max)).top_0())
         .child(at(tick(max / 2.0)).top(relative(0.5)))
         .child(at(tick(0.0)).top(relative(1.0)));
-    let mut plot = div()
-        .relative()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .border_b_1()
-        .border_t_1()
-        .border_color(hsla(GRID))
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(relative(0.5))
-                .h(px(1.))
-                .bg(hsla(GRID)),
-        );
+    let mut plot = div().relative().flex_1().min_w_0().h_full().child(
+        gpui::canvas(|_, _, _| (), |b, (), window, _| paint_grid(b, window))
+            .absolute()
+            .inset_0()
+            .size_full(),
+    );
     // The second lines first, so the main one is drawn over them.
     let (main, rest): (Vec<Line>, Vec<Line>) = lines.into_iter().partition(|l| l.fill);
     for line in rest.into_iter().chain(main) {

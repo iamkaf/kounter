@@ -9,7 +9,7 @@ thread used: a UI thread can only freeze its window by being busy or blocked.
 
 Usage: tools/freeze-test.py (needs Kounter and System Monitor installed, a collector running,
 python3-dbus and gi). It restarts System Monitor on its Processes page (and once more at the end,
-minimized), opens Kounter, and clicks Kounter's sidebar and "Flat" through the RemoteDesktop
+minimized), opens Kounter, and clicks Kounter's Processes tab and "Flat" through the RemoteDesktop
 portal like tools/window-test.py does, so ask before running it on someone's machine. It takes
 about three minutes; the processes are `sleep 600`, ended by the script.
 """
@@ -94,10 +94,10 @@ def main():
         time.sleep(1)
         wt.portal_start()
         home = wt.cursor()
-        wt.move_to(58, 135)  # "Processes" in Kounter's sidebar
+        wt.move_to(170, 68)  # Processes tab
         wt.click()
         time.sleep(1)
-        wt.move_to(100, 81)  # "Flat": every process in one list, as System Monitor shows them
+        wt.move_to(92, 114)  # "Flat": every process in one list, as System Monitor shows them
         wt.click()
         wt.move_to(300, 27)  # Kounter's title bar, over neither list
         time.sleep(2)

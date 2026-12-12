@@ -55,28 +55,28 @@ fn apply_accent(theme: &mut Theme) {
     theme.tokens = ThemeTokens::from(&theme.colors);
 }
 
-pub const BG: u32 = 0x16191F;
-pub const SURFACE: u32 = 0x20242C;
-pub const SURFACE_2: u32 = 0x2B313C;
-pub const LINE: u32 = 0x323944;
-pub const LINE_SOFT: u32 = 0x2B313A;
-pub const INSET_LINE: u32 = 0x343B46;
-pub const TRACK: u32 = 0x38404C;
-pub const GRID: u32 = 0x343B46;
+pub const BG: u32 = 0x101216;
+pub const SURFACE: u32 = 0x191C21;
+pub const SURFACE_2: u32 = 0x252930;
+pub const LINE: u32 = 0x31363E;
+pub const LINE_SOFT: u32 = 0x262B32;
+pub const INSET_LINE: u32 = 0x292F37;
+pub const TRACK: u32 = 0x343942;
+pub const GRID: u32 = 0x292F37;
 pub const TEXT: u32 = 0xF3F5F8;
 pub const TEXT_2: u32 = 0xD6DCE5;
-pub const MUTED: u32 = 0xAFB9C8;
+pub const MUTED: u32 = 0xA4AEBC;
 pub const KBD_LINE: u32 = 0x414B5A;
 /// Kounter's own accent: the CPU series, heat grid and focus rings, unless the system accent
 /// is followed. See [`accent`].
-pub const ACCENT_CPU: u32 = 0x5CC8FF;
+pub const ACCENT_CPU: u32 = 0x62C8FF;
 /// Links, with Kounter's accent.
 pub const LINK: u32 = 0x9BDCFF;
 pub const ACCENT_GPU: u32 = 0xFFA94D;
 /// Each metric's own color, so a graph says what it is before its label does.
-pub const ACCENT_MEMORY: u32 = 0xB79CFF;
-pub const ACCENT_NETWORK: u32 = 0x4FD8C4;
-pub const ACCENT_DISK: u32 = 0xF58FB8;
+pub const ACCENT_MEMORY: u32 = 0xB599FF;
+pub const ACCENT_NETWORK: u32 = 0x4FE0B1;
+pub const ACCENT_DISK: u32 = 0xF38EAE;
 /// A reading near its limit (a hot sensor), and one at it.
 pub const WARM: u32 = 0xFFC861;
 pub const HOT: u32 = 0xFF7A7A;
@@ -85,12 +85,12 @@ pub const DANGER_BG: u32 = 0x3A1E22;
 pub const DANGER_LINE: u32 = 0x5A2A30;
 pub const DANGER_TEXT: u32 = 0xFFC2C8;
 /// The selected row in a table.
-pub const SELECTED: u32 = 0x293E50;
+pub const SELECTED: u32 = 0x20374B;
 
 pub const SANS: &str = "Inter";
 pub const MONO: &str = "JetBrains Mono";
 
-pub const CARD_RADIUS: Pixels = px(9.);
+pub const CARD_RADIUS: Pixels = px(6.);
 pub const CONTROL_RADIUS: Pixels = px(6.);
 pub const GAP: Pixels = px(14.);
 pub const PAGE_PADDING: Pixels = px(24.);
@@ -169,6 +169,6 @@ mod tests {
         assert_eq!(mix(0x000000, 0xFFFFFF, 0.5), 0x808080);
         assert_eq!(mix(0x3DAEE9, 0x3DAEE9, 0.4), 0x3DAEE9);
         // Kounter's own pair, near enough.
-        assert_eq!(mix(ACCENT_CPU, 0xFFFFFF, 0.4), 0x9DDEFF);
+        assert_eq!(mix(ACCENT_CPU, 0xFFFFFF, 0.4), 0xA1DEFF);
     }
 }

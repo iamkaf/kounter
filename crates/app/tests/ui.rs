@@ -48,7 +48,7 @@ fn slash_focuses_the_filter_and_then_types(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn sidebar_and_range_respond_to_clicks(cx: &mut TestAppContext) {
+fn tabs_and_range_respond_to_clicks(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
 
     click(cx, "range 1 h");
@@ -63,7 +63,7 @@ fn sidebar_and_range_respond_to_clicks(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn every_page_opens_from_the_sidebar(cx: &mut TestAppContext) {
+fn every_page_opens_from_the_tabs(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     for (name, page) in [
         ("Processes", Page::Processes),
@@ -79,7 +79,7 @@ fn every_page_opens_from_the_sidebar(cx: &mut TestAppContext) {
         click(cx, &format!("nav {name}"));
         assert_eq!(cx.read(|cx| view.read(cx).page()), page);
     }
-    // A summary card leads to its page.
+    // A metric label leads to its page.
     click(cx, "stat Memory");
     assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Memory);
 }
@@ -353,4 +353,131 @@ fn delete_and_enter_end_the_selected_process(cx: &mut TestAppContext) {
         std::os::unix::process::ExitStatusExt::signal(&status),
         Some(libc::SIGTERM)
     );
+}
+
+#[gpui::test]
+fn compare_history_and_inspect_without_leaving_overview(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let proc = process(33, 1, "editor", 11.);
+    let mut data = Data {
+        status: Status::Running,
+        summary: Some(kounter::client::Summary {
+            tick_ms: 1000,
+            ..Default::default()
+        }),
+        processes: vec![proc.clone()],
+        cpu: (0..60).map(|i| i as f32).collect(),
+        ..Default::default()
+    };
+    data.set_detail(proc.pid, Some(detail(&proc)));
+    view.update(cx, |v, cx| v.set_data(data, cx));
+    cx.run_until_parked();
+    let mid = cx.debug_bounds("plot CPU").unwrap().center();
+    cx.simulate_mouse_move(mid, None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("history cursor").is_some());
+    click(cx, "pause history");
+    assert!(cx.debug_bounds("resume history").is_some());
+    cx.simulate_keystrokes("space");
+    assert!(cx.debug_bounds("pause history").is_some());
+    cx.simulate_keystrokes("space escape");
+    assert!(cx.debug_bounds("pause history").is_some());
+    click(cx, "rank Memory");
+    click(cx, "ranked 33");
+    assert_eq!(cx.read(|cx| view.read(cx).selected_process(cx)), Some(33));
+    assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Overview);
+    assert!(cx.debug_bounds("inspector").is_some());
+    cx.simulate_keystrokes("delete");
+    assert_eq!(cx.read(|cx| view.read(cx).pane()), Pane::ConfirmEnd);
+    cx.simulate_keystrokes("escape escape");
+    assert!(cx.debug_bounds("inspector").is_none());
+    click(cx, "all processes");
+    assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Processes);
+    let mut big = process(24, 1, "large", 1.);
+    big.memory = 40 << 20;
+    view.update(cx, |v, cx| v.show(vec![proc, big], None, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| view.read(cx).process_rows(cx)), vec![24, 33]);
+}
+
+#[gpui::test]
+fn search_and_keyboard_navigation_work_from_hardware_pages(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    cx.simulate_keystrokes("ctrl-3");
+    assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Cpu);
+    click(cx, "find process");
+    assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Processes);
+    assert!(cx.update(|w, cx| view.read(cx).filter_focused(w, cx)));
+    cx.simulate_keystrokes("ctrl-1");
+    assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Overview);
+}
+
+#[gpui::test]
+fn pinning_a_spike_replays_only_the_matching_sample(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    // At one tick every two seconds, either side of the exact midpoint rounds to
+    // one of the two middle samples. Both belong to the previous leader.
+    for seq in 1..=30 {
+        let pid = if seq <= 16 { 44 } else { 77 };
+        let data = Data {
+            status: Status::Running,
+            summary: Some(kounter::client::Summary {
+                seq,
+                tick_ms: 2000,
+                ..Default::default()
+            }),
+            processes: vec![process(pid, 1, "worker", 50.)],
+            cpu: vec![50.; seq as usize].into_iter().collect(),
+            ..Default::default()
+        };
+        view.update(cx, |v, cx| v.set_data(data, cx));
+    }
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ranked 77").is_some());
+    cx.simulate_keystrokes("space");
+    assert!(cx.debug_bounds("recorded 77").is_some());
+    assert!(cx.debug_bounds("rank GPU").is_none());
+    let mid = cx.debug_bounds("plot CPU").unwrap().center();
+    cx.simulate_mouse_move(mid, None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("recorded 44").is_some());
+    click(cx, "plot CPU");
+    assert!(cx.debug_bounds("recorded 44").is_some());
+    click(cx, "recorded 44");
+    assert!(cx.debug_bounds("inspector").is_none());
+    assert!(cx.debug_bounds("history cursor").is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("ranked 77").is_some());
+    click(cx, "range 1 h");
+    click(cx, "plot CPU");
+    assert!(cx.debug_bounds("recorded 44").is_none());
+    assert!(cx.debug_bounds("ranked 77").is_none());
+    click(cx, "resume history");
+    assert!(cx.debug_bounds("ranked 77").is_some());
+}
+
+#[gpui::test]
+fn sensors_filter_across_chips(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    click(cx, "nav Sensors");
+    let data = Data {
+        sensors: ["temperature", "fan"]
+            .map(|kind| kounter_proto::SensorInfo {
+                id: kind.into(),
+                chip: "test".into(),
+                label: kind.into(),
+                kind: kind.into(),
+                value: 42.,
+                high: 90.,
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    view.update(cx, |v, cx| v.set_data(data, cx));
+    cx.run_until_parked();
+    click(cx, "chip Fans");
+    assert!(cx.debug_bounds("sensor fan").is_some());
+    assert!(cx.debug_bounds("sensor temperature").is_none());
+    click(cx, "chip All");
+    assert!(cx.debug_bounds("sensor temperature").is_some());
 }

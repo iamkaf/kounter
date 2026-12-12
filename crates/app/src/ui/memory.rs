@@ -1,7 +1,7 @@
 //! The Memory page.
 
+use super::Kounter;
 use super::kit::{self, DASH, Line, Scale, card, card_head, card_title, label, legend, page_head};
-use super::{Column, Kounter};
 use crate::format;
 use crate::theme::*;
 use gpui::prelude::FluentBuilder as _;
@@ -69,7 +69,6 @@ impl Kounter {
                         200.,
                     )),
             )
-            .child(self.top_processes("Largest processes", Column::Memory, cx))
     }
 
     /// Where the memory is now: used, cache, free, and swap.

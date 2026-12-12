@@ -1,13 +1,17 @@
 //! The Disks, Network and Sensors pages.
 
+use super::Kounter;
 use super::kit::{
     self, DASH, Line, Scale, card, card_head, card_title, label, legend, mono, page_head,
 };
-use super::{Column, Kounter};
 use crate::format;
 use crate::theme::*;
+use gpui::InteractiveElement;
 use gpui::prelude::FluentBuilder as _;
-use gpui::{Context, Div, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui::{
+    Context, Div, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
+    px,
+};
 use gpui_component::{Icon, Sizable as _};
 use gpui_kit_assets::IconName as Lucide;
 use kounter_proto::{InterfaceInfo, SensorInfo};
@@ -27,7 +31,7 @@ impl Kounter {
             1 => "1 disk".to_owned(),
             n => format!("{n} disks"),
         };
-        let disks: Vec<(usize, Div)> = d
+        let disks: Vec<Div> = d
             .disks
             .iter()
             .map(|disk| {
@@ -37,65 +41,62 @@ impl Kounter {
                 } else {
                     disk.model.clone()
                 };
-                (
-                    3,
-                    card()
-                        .p(px(16.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(card_head(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .min_w_0()
-                                .child(
-                                    Icon::new(Lucide::HardDrive)
-                                        .with_size(px(16.))
-                                        .text_color(hsla(ACCENT_DISK)),
-                                )
-                                .child(card_title(
-                                    title,
-                                    format!("{} · {}", disk.name, format::bytes(disk.size)),
-                                )),
-                            div()
-                                .flex()
-                                .flex_none()
-                                .gap(px(14.))
-                                .child(legend(ACCENT_DISK, "Read", format::rate(disk.read)))
-                                .child(legend(write_color, "Write", format::rate(disk.write))),
-                        ))
-                        .child(kit::duo(
-                            (
-                                ACCENT_DISK,
-                                recent.map(|r| r.0.last(RECENT_SLOTS)).unwrap_or_default(),
-                            ),
-                            (
-                                write_color,
-                                recent.map(|r| r.1.last(RECENT_SLOTS)).unwrap_or_default(),
-                            ),
-                            RECENT_SLOTS,
-                            100_000.0,
-                            48.,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(12.))
-                                .child(label("Busy").w(px(40.)).flex_none())
-                                .child(kit::meter((disk.busy / 100.0) as f32, ACCENT_DISK, 6.))
-                                .child(
-                                    div()
-                                        .w(px(40.))
-                                        .flex_none()
-                                        .text_right()
-                                        .text_size(px(13.))
-                                        .child(format!("{:.0}%", disk.busy)),
-                                ),
+                card()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(card_head(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .min_w_0()
+                            .child(
+                                Icon::new(Lucide::HardDrive)
+                                    .with_size(px(16.))
+                                    .text_color(hsla(ACCENT_DISK)),
+                            )
+                            .child(card_title(
+                                title,
+                                format!("{} · {}", disk.name, format::bytes(disk.size)),
+                            )),
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(px(14.))
+                            .child(legend(ACCENT_DISK, "Read", format::rate(disk.read)))
+                            .child(legend(write_color, "Write", format::rate(disk.write))),
+                    ))
+                    .child(kit::duo(
+                        (
+                            ACCENT_DISK,
+                            recent.map(|r| r.0.last(RECENT_SLOTS)).unwrap_or_default(),
                         ),
-                )
+                        (
+                            write_color,
+                            recent.map(|r| r.1.last(RECENT_SLOTS)).unwrap_or_default(),
+                        ),
+                        RECENT_SLOTS,
+                        100_000.0,
+                        48.,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(label("Busy").w(px(40.)).flex_none())
+                            .child(kit::meter((disk.busy / 100.0) as f32, ACCENT_DISK, 6.))
+                            .child(
+                                div()
+                                    .w(px(40.))
+                                    .flex_none()
+                                    .text_right()
+                                    .text_size(px(13.))
+                                    .child(format!("{:.0}%", disk.busy)),
+                            ),
+                    )
             })
             .collect();
         kit::page()
@@ -136,9 +137,8 @@ impl Kounter {
                         180.,
                     )),
             )
-            .when(!disks.is_empty(), |p| p.child(kit::two_columns(disks)))
+            .children(disks)
             .child(self.filesystems_card())
-            .child(self.top_processes("Busiest on disk", Column::Disk, cx))
     }
 
     fn filesystems_card(&self) -> impl IntoElement {
@@ -165,7 +165,7 @@ impl Kounter {
                 .when(i > 0, |r| r.border_t_1().border_color(hsla(LINE_SOFT)))
                 .child(
                     div()
-                        .w(px(260.))
+                        .w(px(185.))
                         .flex_none()
                         .min_w_0()
                         .font_features(kit::words())
@@ -385,17 +385,47 @@ impl Kounter {
             })
     }
 
-    pub(super) fn sensors_page(&self) -> impl IntoElement + use<> {
+    pub(super) fn sensors_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let d = &self.data;
         let mut chips: Vec<(String, Vec<&SensorInfo>)> = Vec::new();
-        for sensor in &d.sensors {
+        let filters = div().flex().items_center().gap(px(6.)).children(
+            [
+                (None, "All"),
+                (Some("temperature"), "Temperature"),
+                (Some("fan"), "Fans"),
+                (Some("power"), "Power"),
+                (Some("voltage"), "Voltage"),
+                (Some("current"), "Current"),
+            ]
+            .into_iter()
+            .filter(|(kind, _)| {
+                kind.is_none_or(|k| {
+                    self.sensor_kind == Some(k) || d.sensors.iter().any(|s| s.kind == k)
+                })
+            })
+            .map(|(kind, name)| {
+                super::processes::chip_frame(name, name, self.sensor_kind == kind)
+                    .child(name)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sensor_kind = kind;
+                        cx.notify();
+                    }))
+            }),
+        );
+        for sensor in d
+            .sensors
+            .iter()
+            .filter(|s| self.sensor_kind.is_none_or(|k| s.kind == k))
+        {
             match chips.last_mut() {
                 Some((chip, list)) if *chip == sensor.chip => list.push(sensor),
                 _ => chips.push((sensor.chip.clone(), vec![sensor])),
             }
         }
-        let subtitle = match (d.sensors.len(), chips.len()) {
+        let count: usize = chips.iter().map(|(_, list)| list.len()).sum();
+        let subtitle = match (count, chips.len()) {
             (0, _) => String::new(),
+            (1, 1) => "1 reading".to_owned(),
             (n, 1) => format!("{n} readings from one chip"),
             (n, c) => format!("{n} readings from {c} chips"),
         };
@@ -404,11 +434,17 @@ impl Kounter {
             .map(|(chip, list)| (list.len() + 2, self.chip_card(chip, &list)))
             .collect();
         kit::page()
-            .child(page_head("Sensors", subtitle, None))
+            .child(page_head(
+                "Sensors",
+                subtitle,
+                Some(filters.into_any_element()),
+            ))
             .map(|p| {
                 if cards.is_empty() {
-                    p.child(card().child(kit::empty(if d.summary.is_some() {
-                        "Loading the sensors…"
+                    p.child(card().child(kit::empty(if self.sensor_kind.is_some() {
+                        "No readings in this category. Choose All to see every sensor."
+                    } else if d.summary.is_some() {
+                        "No sensors reported."
                     } else {
                         "Waiting for the collector…"
                     })))
@@ -437,6 +473,10 @@ impl Kounter {
                 _ => 1.0,
             };
             div()
+                .debug_selector({
+                    let id = sensor.id.clone();
+                    move || format!("sensor {id}")
+                })
                 .flex()
                 .items_center()
                 .gap(px(14.))

@@ -1,10 +1,10 @@
 //! The CPU and GPU pages.
 
+use super::Kounter;
 use super::kit::{
     self, DASH, Line, Scale, card, card_head, card_title, label, legend, page_head, tile, tiles,
 };
-use super::overview::cpu_subtitle;
-use super::{Column, Kounter};
+use crate::client::Summary;
 use crate::client::{THREAD_HISTORY_SECS, samples};
 use crate::format;
 use crate::theme::*;
@@ -26,12 +26,6 @@ impl Kounter {
             ))
             .child(tiles([
                 tile(
-                    "Load",
-                    s.map_or(DASH.to_owned(), |s| format!("{:.0}%", s.cpu)),
-                    s.map(|s| format!("{} threads", s.cpu_threads))
-                        .unwrap_or_default(),
-                ),
-                tile(
                     "Clock",
                     freq.map_or(DASH.to_owned(), format::ghz),
                     s.and_then(|s| s.freq_max_mhz)
@@ -45,17 +39,9 @@ impl Kounter {
                     "",
                 ),
                 tile(
-                    "Load average · 1 min",
+                    "1 min load average",
                     load.map_or(DASH.to_owned(), |[a, _, _]| format!("{a:.2}")),
                     load.map(|[_, b, c]| format!("5m {b:.2} · 15m {c:.2}"))
-                        .unwrap_or_default(),
-                ),
-                tile(
-                    "Uptime",
-                    s.and_then(|s| s.uptime)
-                        .map_or(DASH.to_owned(), kit::uptime),
-                    s.and_then(|s| s.processes)
-                        .map(|p| format!("{p} processes running"))
                         .unwrap_or_default(),
                 ),
             ]))
@@ -77,11 +63,10 @@ impl Kounter {
                         vec![Line::main(accent(), d.cpu.last(slots))],
                         slots,
                         Scale::Percent,
-                        200.,
+                        156.,
                     )),
             )
             .child(self.threads_card())
-            .child(self.top_processes("Busiest processes", Column::Cpu, cx))
     }
 
     /// A small graph for each hardware thread.
@@ -104,10 +89,13 @@ impl Kounter {
                     .flex_1()
                     .flex_basis(px(0.))
                     .min_w_0()
-                    .px(px(10.))
+                    .px(px(6.))
                     .pt(px(8.))
                     .pb(px(6.))
-                    .bg(alpha(BG, 0.58))
+                    .bg(alpha(
+                        accent(),
+                        0.025 + (load as f32 / 100.).clamp(0., 1.) * 0.12,
+                    ))
                     .rounded(px(4.))
                     .flex()
                     .flex_col()
@@ -129,7 +117,7 @@ impl Kounter {
                         history.unwrap_or_default(),
                         slots,
                         Scale::Percent,
-                        30.,
+                        28.,
                     ))
             })
             .collect();
@@ -174,7 +162,7 @@ impl Kounter {
             (Some(used), Some(total)) if total > 0 => Some((used, total)),
             _ => None,
         };
-        let vram_color = second(ACCENT_GPU);
+        let vram_color = ACCENT_MEMORY;
         kit::page()
             .child(page_head(
                 "GPU",
@@ -182,25 +170,6 @@ impl Kounter {
                 Some(self.range_picker(cx).into_any_element()),
             ))
             .child(tiles([
-                tile(
-                    "Load",
-                    format!("{:.0}%", g.load),
-                    g.encoder
-                        .map(|e| format!("video encoder {e:.0}%"))
-                        .unwrap_or_default(),
-                ),
-                tile(
-                    "Video memory",
-                    vram.map_or(DASH.to_owned(), |(used, _)| format::bytes(used)),
-                    vram.map(|(used, total)| {
-                        format!(
-                            "of {}, {:.0}%",
-                            format::bytes(total),
-                            kit::share(used, total) * 100.0
-                        )
-                    })
-                    .unwrap_or_default(),
-                ),
                 tile(
                     "Temperature",
                     g.temp.map_or(DASH.to_owned(), |t| format!("{t:.0} °C")),
@@ -217,7 +186,9 @@ impl Kounter {
                     "Clock",
                     g.clock_mhz
                         .map_or(DASH.to_owned(), |c| format!("{c:.0} MHz")),
-                    "",
+                    g.encoder
+                        .map(|e| format!("Encoder {e:.0}%"))
+                        .unwrap_or_default(),
                 ),
             ]))
             .child(
@@ -227,7 +198,7 @@ impl Kounter {
                     .flex_col()
                     .gap(px(16.))
                     .child(card_head(
-                        card_title("Load and video memory", ""),
+                        card_title("GPU usage", ""),
                         div()
                             .flex()
                             .gap(px(16.))
@@ -250,6 +221,35 @@ impl Kounter {
                         200.,
                     )),
             )
-            .child(self.top_processes("Processes using the GPU", Column::Gpu, cx))
+            .when_some(vram, |p, (used, total)| {
+                p.child(
+                    card()
+                        .p(px(16.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .child(card_head(
+                            card_title("Video memory", ""),
+                            label(format!(
+                                "{} used of {}",
+                                format::bytes(used),
+                                format::bytes(total)
+                            )),
+                        ))
+                        .child(kit::meter(kit::share(used, total), vram_color, 10.)),
+                )
+            })
     }
+}
+
+fn cpu_subtitle(s: &Summary) -> String {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(model) = &s.cpu_model {
+        parts.push(format::cpu_model(model));
+    }
+    match s.cpu_cores {
+        Some(cores) => parts.push(format!("{cores} cores, {} threads", s.cpu_threads)),
+        None => parts.push(format!("{} threads", s.cpu_threads)),
+    }
+    parts.join(" · ")
 }

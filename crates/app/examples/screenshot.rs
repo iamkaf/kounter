@@ -167,14 +167,27 @@ fn live_data(page: Page) -> zbus::Result<Data> {
     })
 }
 
-/// Smooth made-up readings in the ranges a busy desktop shows.
+/// Deterministic desktop workload with bursts and stretches of idle time.
 fn sample_data(page: Page) -> Data {
     let wave = |n: usize, base: f32, amp: f32, seed: f32| -> Series {
+        let mut state = (seed as u32).wrapping_add(1);
         (0..n)
             .map(|i| {
-                let t = i as f32 + seed;
-                base + amp
-                    * ((t * 0.21).sin() * 0.6 + (t * 0.057).sin() * 0.3 + (t * 0.83).sin() * 0.1)
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = state as f32 / u32::MAX as f32 - 0.5;
+                let t = (n - i - 1) as f32;
+                let burst = |center: f32, width: f32| (1. - (t - center).abs() / width).max(0.);
+                let activity = ((t * 0.38 + seed).sin() * 0.24
+                    + noise * 0.54
+                    + (t * 0.095 + seed).sin() * 0.18
+                    + burst(17., 4.) * 0.65
+                    + burst(41., 2.) * 0.8)
+                    .clamp(-1., 1.);
+                if i + 1 == n {
+                    base
+                } else {
+                    (base + amp * activity).max(0.)
+                }
             })
             .collect()
     };
@@ -239,14 +252,14 @@ fn sample_data(page: Page) -> Data {
                 fan: Some(38.0),
             }),
         }),
-        cpu: wave(3600, 24.0, 18.0, 0.0),
-        mem: wave(3600, 40.0, 1.0, 3.0),
+        cpu: wave(3600, 23.4, 48.0, 0.0),
+        mem: wave(3600, 39.83, 2.3, 3.0),
         swap: wave(3600, 3.8, 0.2, 5.0),
-        net_down: wave(3600, 9_000_000.0, 5_000_000.0, 7.0),
-        net_up: wave(3600, 700_000.0, 300_000.0, 11.0),
-        disk_read: wave(3600, 6_000_000.0, 5_000_000.0, 13.0),
-        disk_write: wave(3600, 2_000_000.0, 1_500_000.0, 19.0),
-        gpu: wave(3600, 36.0, 14.0, 17.0),
+        net_down: wave(3600, 12_400_000.0, 15_000_000.0, 7.0),
+        net_up: wave(3600, 800_000.0, 700_000.0, 11.0),
+        disk_read: wave(3600, 8_900_000.0, 18_000_000.0, 13.0),
+        disk_write: wave(3600, 2_300_000.0, 4_000_000.0, 19.0),
+        gpu: wave(3600, 38.0, 46.0, 17.0),
         gpu_mem: wave(3600, 41.0, 2.0, 23.0),
         threads: threads.to_vec(),
         thread_history: threads
