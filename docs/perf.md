@@ -333,3 +333,41 @@ Sensors page. Measured on a private bus with the release collector, calling the 
 
 No difference beyond noise. Over D-Bus, `Disks()` and `Interfaces()` take 2.7–2.8 ms with
 `busctl` (best of 8), the same as `Summary()`: almost all of it is starting `busctl`.
+
+## Official GPUI and the redesigned app (2026-12-11)
+
+Use the screenshot example with synthetic data to separate UI work from collector and
+D-Bus latency. For example, run this from the checkout with a scratch config directory.
+
+```sh
+XDG_CONFIG_HOME="$(mktemp -d)" KOUNTER_TIMING=1 cargo run --locked -p kounter \
+    --features test-support --example screenshot -- target/overview.png --page overview
+```
+
+At 1280×960 and 2× scale, all nine pages produced byte-identical PNGs
+before and after the framework change. These are debug builds. Each
+invocation reports the median wall time of 101 forced draws on the UI thread, excluding
+startup, screenshot capture and PNG encoding. The baseline uses the same timing block
+backported to `95d7c8e`. The intermediate build is `3966f5c`.
+
+For each page, rotate the order of the three builds across three rounds. The table
+shows the median of each build's three runs in milliseconds.
+
+| Page | gpui-pre 0.3.15 | GPUI 0.3.0, original UI | GPUI 0.3.0, new UI |
+|---|---:|---:|---:|
+| Overview | 18.8 | 13.3 | 13.8 |
+| Processes | 24.3 | 24.2 | 23.3 |
+| CPU | 30.2 | 20.8 | 22.4 |
+
+The machine was compiling other projects throughout. Scheduling delays affect these
+numbers, so small differences are inconclusive. In a separate smoke test the installed
+0.3.0 and local 0.4.0 release builds both reached the first frame and accepted a second
+launch in all three trials. Median startup took 904 and 699 ms respectively under
+Xvfb on a private session bus without a collector. Xvfb lacked DRI3 acceleration.
+These measurements do not establish the cold Wayland startup or steady-state CPU
+budgets above.
+
+The 0.4.0 collector also refreshes `statm` when the minor fault count changes. A
+copy-on-write fault can change the private share at constant RSS. The new check uses
+the existing `stat` read and skips `statm` when both values are stable. This case is
+covered by fixtures. The historical live process-scan measurements predate this fix.
