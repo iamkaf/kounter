@@ -13,7 +13,7 @@
 %global clamp_mtime_to_source_date_epoch 0
 
 Name:           kounter
-Version:        0.4.0
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        A fast system monitor for KDE Plasma
 
@@ -85,6 +85,11 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/*.desktop
 %{_datadir}/plasma/plasmoids/io.github.iamkaf.kounter/
 
 %changelog
+* Fri Dec 11 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.5.0-1
+- Compare resources on a shared timeline and inspect recent process rankings.
+- Add process search across tabs, inline process details, and sensor filters.
+- Preserve short spikes when drawing long histories.
+
 * Fri Dec 11 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.4.0-1
 - Move the desktop app to official GPUI 0.3.0.
 - Compare CPU and GPU histories on Overview, add disk activity, and let the
