@@ -388,6 +388,7 @@ impl Kounter {
 
     /// Take a tick's data.
     fn apply(&mut self, update: client::Update, cx: &mut Context<Self>) {
+        let was_running = self.data.status == Status::Running;
         let record = self.page == Page::Overview && update.has_processes();
         self.data.apply(update);
         if record {
@@ -397,7 +398,11 @@ impl Kounter {
             self.pending_tick = None;
         }
         self.show_processes(cx);
-        cx.notify();
+        // A frozen plot with a recorded ranking has no live pixels. Still apply
+        // every tick for resume, the comparison with now and collector recovery.
+        if !was_running || self.history.recording().is_none() {
+            cx.notify();
+        }
     }
 
     /// Hand the latest list to the process table.
@@ -977,6 +982,36 @@ mod tests {
     use super::describe;
     use crate::client::tests::error_reply;
     use std::io;
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn only_redraw_a_paused_overview_for_live_content(cx: &mut gpui::TestAppContext) {
+        use super::{Data, Kounter, Status, client};
+        use std::{cell::Cell, rc::Rc};
+
+        cx.update(crate::init);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Kounter::with_data(Data::default(), window, cx));
+        view.update(cx, |v, cx| {
+            v.apply(client::Update::default(), cx);
+            v.pin_sample(0);
+        });
+        let changes = Rc::new(Cell::new(0));
+        let count = changes.clone();
+        let _watch = cx.update(|_, cx| cx.observe(&view, move |_, _| count.set(count.get() + 1)));
+        view.update(cx, |v, cx| v.apply(client::Update::default(), cx));
+        assert_eq!(changes.get(), 0);
+        view.update(cx, |v, cx| {
+            v.data.status = Status::Unavailable("offline".into());
+            v.apply(client::Update::default(), cx);
+        });
+        assert_eq!(changes.get(), 1);
+        view.update(cx, |v, cx| {
+            v.pin_sample(1); // No recorded ranking, so the panel compares with now.
+            v.apply(client::Update::default(), cx);
+        });
+        assert_eq!(changes.get(), 2);
+    }
 
     #[test]
     fn describes_why_the_collector_is_unavailable() {

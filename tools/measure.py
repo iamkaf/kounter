@@ -67,7 +67,10 @@ def select_page(display, page):
     if not d:
         raise RuntimeError("Cannot open private X server")
     try:
-        if page != "overview":
+        if page == "paused":
+            for down in (1, 0):
+                xtest.XTestFakeKeyEvent(d, x11.XKeysymToKeycode(d, 32), down, 0)
+        elif page != "overview":
             ctrl, key = 0xffe3, ord(str(PAGES[page]))
             for sym, down in [(ctrl, 1), (key, 1), (key, 0), (ctrl, 0)]:
                 xtest.XTestFakeKeyEvent(d, x11.XKeysymToKeycode(d, sym), down, 0)
@@ -163,7 +166,7 @@ def trial(directory, page, seconds, tick, work):
                             env=env, stdout=trace) as monitor):
                     wait_for(monitor, trace, b"NameAcquired")
                     select_page(display, page)
-                    if page != "overview":
+                    if page in ("processes", "cpu"):
                         wait_for(monitor, trace, b"uint32 0\n" if page == "processes" else b'string "cpu0"')
                 time.sleep(3)
                 return (*measure(app, collector, seconds), startup)
@@ -172,7 +175,7 @@ def trial(directory, page, seconds, tick, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, nargs="+", default=[Path("target/release")])
-    parser.add_argument("--pages", choices=PAGES, nargs="+", default=list(PAGES))
+    parser.add_argument("--pages", choices=[*PAGES, "paused"], nargs="+", default=list(PAGES))
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--tick", type=int, default=1000)

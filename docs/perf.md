@@ -464,3 +464,13 @@ Full buffers and partial lines still take the longer path. The two collectors
 reported the same 40 summary keys, hardware totals, device lists and sample
 counts. Independent live samples a few milliseconds apart differ on active
 processes. The tests also check exact bytes on the same files.
+
+### Paused Overview
+
+`tools/measure.py --pages paused --tick 250 --seconds 8` presses Space after
+first data. Median app CPU over three runs fell from 11.38% to 0.79% of a
+core when the plots and ranking were both frozen. Combined voluntary switches
+fell from 451/s to 318/s. These short trials ran during heavy compilation, so
+the exact CPU cost varies. The app still receives and applies every tick for
+resume. A historical point without a recorded ranking still redraws the
+comparison with the current values, and a change in collector status redraws too.
