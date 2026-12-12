@@ -439,3 +439,28 @@ the median of the second half reported as peak and steady. Short-lived
 children or memory spikes between samples can be missed. The kernel here
 doesn't expose wakeup counts. Voluntary context switches per second, summed
 over threads, are a proxy and include waits unrelated to timers.
+
+### Process file reads
+
+On this busy desktop, three 20 s runs of the 0.6.0 release at 1 Hz gave
+4.08% of a core on Overview, 4.82% on Processes and 4.57% on CPU, including
+the collector. Processes was the busiest of the three. Load varied enough
+to warrant alternating binaries for the final comparison.
+
+To isolate the process scan, run old and new release collectors side by side
+on separate private buses at 250 ms. Request the top 16 processes, allow
+1.4 s to warm up, renew the request and measure the next 32 scans without
+other calls. Alternate launch order. Median of three 8 s intervals with
+about 920 processes, using the process CPU clock and the change in
+`/proc/PID/io`'s `syscr` divided by 32:
+
+| Collector | CPU, % of one core | Read calls per scan |
+|---|---:|---:|
+| 0.6.0 | 7.67 | 3,588 |
+| Skip EOF probes for complete PID records | 7.26 | 1,889 |
+
+The difference is one read per complete `stat`, `statm` or `io` record.
+Full buffers and partial lines still take the longer path. The two collectors
+reported the same 40 summary keys, hardware totals, device lists and sample
+counts. Independent live samples a few milliseconds apart differ on active
+processes. The tests also check exact bytes on the same files.

@@ -32,6 +32,17 @@ impl SysFile {
 /// Read all of `file` from offset 0 into `buf` and return the length read. `buf` only grows,
 /// and its contents past the returned length are stale.
 pub fn pread_all(file: &File, buf: &mut Vec<u8>) -> io::Result<usize> {
+    pread(file, buf, false)
+}
+
+/// Only for /proc/PID/{stat,statm,io}. Linux emits each of these as a single
+/// record, so a short read ending in a newline needs no second syscall for EOF.
+/// Keep reading on a full buffer or a partial line, just as for larger files.
+pub(crate) fn pread_pid(file: &File, buf: &mut Vec<u8>) -> io::Result<usize> {
+    pread(file, buf, true)
+}
+
+fn pread(file: &File, buf: &mut Vec<u8>, single_record: bool) -> io::Result<usize> {
     if buf.len() < 4096 {
         buf.resize(4096, 0);
     }
@@ -42,7 +53,12 @@ pub fn pread_all(file: &File, buf: &mut Vec<u8>) -> io::Result<usize> {
         }
         match file.read_at(&mut buf[len..], len as u64) {
             Ok(0) => return Ok(len),
-            Ok(n) => len += n,
+            Ok(n) => {
+                len += n;
+                if single_record && len < buf.len() && buf[len - 1] == b'\n' {
+                    return Ok(len);
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
@@ -144,6 +160,17 @@ mod tests {
     }
 
     #[test]
+    fn pid_reads_replace_the_previous_record() {
+        let mut buf = Vec::new();
+        for name in ["pid_stat", "pid_io", "pid_statm", "pid_stat"] {
+            let path = format!("tests/fixtures/{name}");
+            let file = File::open(&path).unwrap();
+            let n = pread_pid(&file, &mut buf).unwrap();
+            assert_eq!(&buf[..n], std::fs::read(path).unwrap());
+        }
+    }
+
+    #[test]
     fn lists_the_same_pids_as_read_dir() {
         let mut dir = ProcDir::open().unwrap();
         let mut pids = Vec::new();
@@ -176,6 +203,9 @@ mod tests {
         std::fs::write(&path, &data).unwrap();
         let mut f = SysFile::open(&path).unwrap();
         let read = f.read().unwrap().to_vec();
+        let mut buf = Vec::new();
+        let n = pread_pid(&f.file, &mut buf).unwrap();
+        assert_eq!(&buf[..n], data);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(read, data);
     }

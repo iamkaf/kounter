@@ -1,4 +1,4 @@
-use crate::files::{ProcDir, SysFile, pread_all, read_into};
+use crate::files::{ProcDir, SysFile, pread_pid, read_into};
 use crate::gpu::{self, Gpu, ProcUse, Reading};
 use crate::history::Ring;
 use crate::hwmon;
@@ -614,7 +614,7 @@ impl Collector {
         // Re-read the stat file of the process we knew under this PID. If that fails, the
         // process is gone and the PID may already belong to a new one, so open it afresh.
         let held = match self.procs.get(&pid).and_then(|p| p.stat.as_ref()) {
-            Some(f) => pread_all(f, &mut self.buf).ok().filter(|&n| n > 0),
+            Some(f) => pread_pid(f, &mut self.buf).ok().filter(|&n| n > 0),
             None => None,
         };
         let mut fresh = None;
@@ -623,7 +623,7 @@ impl Collector {
             None => {
                 set_path(&mut self.path, pid, "stat");
                 let f = File::open(&self.path).ok()?;
-                let n = pread_all(&f, &mut self.buf).ok()?;
+                let n = pread_pid(&f, &mut self.buf).ok()?;
                 fresh = Some(f);
                 n
             }
@@ -1266,7 +1266,7 @@ fn read_held(
         *slot = Some(File::open(&*path)?);
     }
     let result = match slot {
-        Some(f) => pread_all(f, buf),
+        Some(f) => pread_pid(f, buf),
         None => return Err(io::ErrorKind::NotFound.into()),
     };
     if result.is_err() {
