@@ -3441,7 +3441,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kounter"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -3458,7 +3458,7 @@ dependencies = [
 
 [[package]]
 name = "kounter-collector"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "kounter-proto",
@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "kounter-proto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "zbus 6.6.0",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "kounter-tray"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "kounter-proto",
  "ksni",
