@@ -24,7 +24,7 @@ WORK = os.path.join(REPO, "target", "window-test")
 os.makedirs(WORK, exist_ok=True)
 TOKEN = os.path.join(WORK, "portal-token")
 APP_ID = "io.github.iamkaf.Kounter"
-TITLE_Y = 27  # the title bar's middle, from the frame's top
+TITLE_Y = 17  # the title bar's middle, from the frame's top
 BUTTONS = {"minimize": -86, "maximize": -52, "close": -18}  # from the frame's right edge
 
 bus = dbus.SessionBus()
@@ -183,7 +183,7 @@ KEYCODES = {
     **dict(zip("qwertyuiop", range(16, 26))),
     **dict(zip("asdfghjkl", range(30, 39))),
     **dict(zip("zxcvbnm", range(44, 51))),
-    "-": 12, "backspace": 14, "enter": 28, "delete": 111,
+    "-": 12, "backspace": 14, "enter": 28, "delete": 111, "down": 108,
 }
 
 
@@ -228,7 +228,7 @@ def check(name, ok, detail=""):
     print(("PASS  " if ok else "FAIL  ") + name + (f"  ({detail})" if detail else ""), flush=True)
 
 
-def title_bar(f, x=500):
+def title_bar(f, x=164):
     return f["x"] + x, f["y"] + TITLE_Y
 
 
@@ -247,7 +247,7 @@ def cpu_seconds(pid):
 
 def processes_tests(app, coll):
     f = window()["f"]
-    move_to(f["x"] + 170, f["y"] + 68)  # Processes tab
+    move_to(f["x"] + 154, f["y"] + 58)  # Processes tab
     click()
     pump(1500)
     # A process of our own to find and end: a copy of sleep with a name nothing else has.
@@ -262,7 +262,7 @@ def processes_tests(app, coll):
         for k in token:
             key(k)
         pump(2500)  # the next tick brings the filtered list
-        move_to(f["x"] + 200, f["y"] + 192)  # the first row
+        move_to(f["x"] + 200, f["y"] + 134)  # the first row
         click()
         pump(800)
         print(f"      selected: {screenshot('processes.png')}")
@@ -294,16 +294,16 @@ def processes_tests(app, coll):
         a1, c1 = cpu_seconds(app.pid), cpu_seconds(coll.pid)
         print(f"      Processes screen, 30 s: app {100 * (a1 - a0) / 30:.2f}% of a core, "
               f"collector {100 * (c1 - c0) / 30:.2f}%")
-    move_to(f["x"] + 60, f["y"] + 68)  # Overview tab
+    move_to(f["x"] + 52, f["y"] + 58)  # Overview tab
     click()
     pump(500)
 
 
 def tests(app, coll):
     f = window()["f"]
-    check("opens at 1280×960", (f["width"], f["height"]) == (1280, 960), f"{f['width']}×{f['height']}")
+    check("opens at 1040×740", (f["width"], f["height"]) == (1040, 740), f"{f['width']}×{f['height']}")
 
-    move_to(*title_bar(f))
+    move_to(*title_bar(f, 340))
     start = cursor()
     drag(150, 90)
     end, g = cursor(), window()["f"]
@@ -345,7 +345,7 @@ def tests(app, coll):
     move_to(f["x"] + f["width"] - 1, f["y"] + f["height"] - 1)
     drag(-900, -900, 30)
     g = window()["f"]
-    check("stops at the minimum size", (g["width"], g["height"]) == (960, 640), f"{g['width']}×{g['height']}")
+    check("stops at the minimum size", (g["width"], g["height"]) == (560, 500), f"{g['width']}×{g['height']}")
 
     press_button("maximize")
     check("maximize button maximizes", window()["max"])

@@ -3,13 +3,14 @@
 //!     cargo run -p kounter --features test-support --example screenshot -- \
 //!         [--live] [--page <name>] [--size WxH] [--accent RRGGBB] <out.png>
 //!
+//! Use `--pin N` on Overview for a sample N ticks ago, or `--list` for an unselected table.
 //! By default it draws made-up readings, so the picture is the same every time. `--live`
 //! asks the running collector instead (and waits a few ticks, so the small graphs have
 //! something in them). `--page` picks the page: overview (the default), processes, cpu,
 //! memory, gpu, disks, network, sensors or settings; `--processes` and `--settings` are short
 //! for two of them. On the Processes page the busiest process (or firefox, in the made-up
 //! readings) is selected and expanded. `--size` sets the window's size in logical pixels
-//! (1280x960, as the app opens, by default). `--accent` draws with another accent color.
+//! (1280x960 by default). `--accent` draws with another accent color.
 
 use gpui::{AppContext as _, HeadlessAppContext, px, size};
 use kounter::client::{self, Data, Detail, Gpu, Processes, Series, Status, Summary, Want};
@@ -21,6 +22,8 @@ use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut live = false;
+    let mut pin = None;
+    let mut list = false;
     let mut page = Page::Overview;
     let mut accent = None;
     let mut window_size = (1280.0, 960.0);
@@ -29,6 +32,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--live" => live = true,
+            "--pin" => {
+                pin = Some(
+                    args.next()
+                        .ok_or("--pin needs an offset")?
+                        .parse::<usize>()?,
+                )
+            }
+            "--list" => list = true,
             "--processes" => page = Page::Processes,
             "--settings" => page = Page::Settings,
             "--page" => {
@@ -56,7 +67,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         sample_data(page)
     };
-    let select = if processes { data.detail_pid } else { None };
+    let select = if processes && !list {
+        data.detail_pid
+    } else {
+        None
+    };
 
     let mut cx = HeadlessAppContext::with_platform(
         gpui_platform::current_platform(true).text_system(),
@@ -78,6 +93,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             view.go(page, window, cx);
             // After going there: a page clears the last page's process list.
             view.set_data(data, cx);
+            if let Some(offset) = pin {
+                view.pin_sample(offset);
+            }
             if let Some(pid) = select {
                 view.select(pid, true, cx);
             }

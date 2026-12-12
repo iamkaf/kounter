@@ -22,15 +22,11 @@ impl Kounter {
         kit::page()
             .max_w(px(820.))
             .mx_auto()
-            .child(kit::page_head(
-                "Settings",
-                "Changes are saved automatically",
-                None,
-            ))
+            .child(kit::page_head("Settings", "", None))
             .child(self.rate_card(cx))
             .child(self.accent_card(cx))
             .child(shortcuts())
-            .child(about_card())
+            .child(about_card(self))
     }
 
     fn rate_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -43,17 +39,11 @@ impl Kounter {
                     d.on_click(cx.listener(move |this, _, _, cx| this.set_tick(ms, cx)))
                 })
         });
-        let note = match summary {
-            Some(s) => format!(
-                "Collector CPU usage is {:.1}%. Faster updates use more CPU. History covers \
-                 one hour.",
-                s.collector_cpu
-            ),
-            None => "The collector isn't running, so the rate can't be changed.".to_owned(),
-        };
-        section("Update rate", "Applies to the app, panel widgets and tray.")
+        section("Update rate", "App, widgets and tray")
             .child(div().flex().flex_wrap().gap(px(8.)).children(chips))
-            .child(label(note))
+            .when(summary.is_none(), |d| {
+                d.child(label("Collector unavailable"))
+            })
     }
 
     fn accent_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -70,27 +60,18 @@ impl Kounter {
                 .child(text)
                 .on_click(cx.listener(move |this, _, _, cx| this.choose_accent(accent, cx)))
         };
-        let note = match (self.settings.accent, self.system_accent) {
-            (_, Some(hex)) => {
-                format!("Plasma currently uses #{hex:06X}.")
-            }
-            (Accent::System, None) => {
-                "No accent found in ~/.config/kdeglobals; using Kounter blue.".to_owned()
-            }
-            (Accent::Kounter, None) => "No accent found in ~/.config/kdeglobals.".to_owned(),
-        };
-        section(
-            "Accent",
-            "Used for selections, CPU graphs and keyboard focus.",
-        )
-        .child(
-            div()
-                .flex()
-                .gap(px(8.))
-                .child(choice(Accent::Kounter, "Kounter blue", Some(ACCENT_CPU)))
-                .child(choice(Accent::System, "Plasma accent", self.system_accent)),
-        )
-        .child(label(note))
+        section("Accent", "")
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(choice(Accent::Kounter, "Kounter blue", Some(ACCENT_CPU)))
+                    .child(choice(Accent::System, "Plasma accent", self.system_accent)),
+            )
+            .when(
+                self.system_accent.is_none() && self.settings.accent == Accent::System,
+                |d| d.child(label("Plasma accent unavailable")),
+            )
     }
 
     /// Ask the collector to sample every `ms`; the chip shows it until the summaries do.
@@ -174,14 +155,11 @@ fn section(title: &'static str, subtitle: &'static str) -> gpui::Div {
 fn shortcuts() -> gpui::Div {
     section("Keyboard shortcuts", "").children(
         [
-            (
-                "Ctrl + 1–8",
-                "Switch tabs in order, from Overview to Sensors",
-            ),
+            ("Ctrl + 1–8", "Switch pages"),
             ("/  or  Ctrl + F", "Find a process"),
-            ("Space", "Pause or resume the activity graphs"),
-            ("Delete", "Ask to end the selected process"),
-            ("Escape", "Cancel, close details or return to live graphs"),
+            ("Space", "Pause or resume"),
+            ("Delete", "End process…"),
+            ("Escape", "Back or cancel"),
         ]
         .map(|(key, action)| {
             div()
@@ -195,7 +173,7 @@ fn shortcuts() -> gpui::Div {
     )
 }
 
-fn about_card() -> impl IntoElement {
+fn about_card(app: &Kounter) -> impl IntoElement {
     let row = |name: &'static str, value: gpui::Div| {
         div()
             .flex()
@@ -204,13 +182,27 @@ fn about_card() -> impl IntoElement {
             .child(div().w(px(120.)).text_color(hsla(MUTED)).child(name))
             .child(value.text_color(hsla(TEXT_2)))
     };
-    section("About", "Kounter, a system monitor for KDE Plasma.")
-        .child(row("Version", mono().child(env!("CARGO_PKG_VERSION"))))
+    section("About", "")
+        .child(row("Kounter", mono().child(env!("CARGO_PKG_VERSION"))))
+        .child(row("Computer", div().child(app.hostname.clone())))
+        .when_some(app.data.summary.as_ref(), |d, s| {
+            d.when_some(s.uptime, |d, secs| {
+                d.child(row("Uptime", div().child(kit::uptime(secs))))
+            })
+            .when_some(s.threads, |d, count| {
+                d.child(row(
+                    "Threads",
+                    div().child(crate::format::grouped(count.into())),
+                ))
+            })
+            .child(row(
+                "Collector",
+                div().child(format!(
+                    "{:.1}% CPU  ·  {}",
+                    s.collector_cpu,
+                    crate::format::bytes(s.collector_rss)
+                )),
+            ))
+        })
         .child(row("Configuration", mono().child("~/.config/kounter/")))
-        .child(row(
-            "Panel widget",
-            div()
-                .font_features(kit::words())
-                .child("Right-click it and choose Configure."),
-        ))
 }

@@ -101,6 +101,14 @@ impl Kounter {
         self.processes.pane = super::Pane::Buttons;
     }
 
+    pub fn pin_sample(&mut self, offset: usize) {
+        self.pause_history();
+        let snapshot = self.history.frozen.as_deref().unwrap_or(&self.data);
+        let slots = snapshot.samples(self.range.seconds());
+        self.history.pinned = Some(offset.min(slots.saturating_sub(1)));
+        self.history.cursor = None;
+    }
+
     pub(super) fn toggle_history(&mut self, cx: &mut Context<Self>) {
         if self.history.frozen.take().is_none() && self.data.summary.is_some() {
             self.pause_history();
@@ -110,39 +118,20 @@ impl Kounter {
         cx.notify();
     }
 
-    pub(super) fn overview(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let d = self.history.frozen.as_deref().unwrap_or(&self.data);
+    pub(super) fn timeline_controls(&self, small: bool, cx: &mut Context<Self>) -> Div {
         let paused = self.history.frozen.is_some();
-        let compact = window.viewport_size().height < px(760.);
-        let s = d.summary.as_ref();
-        let slots = d.samples(self.range.seconds()).max(2);
-        let offset = self
+        let offset = self.history.cursor.or(self.history.pinned);
+        let tick = self
             .history
-            .cursor
-            .or(self.history.pinned)
-            .map(|i| i.min(slots - 1));
-        let tick = d.last_tick().unwrap_or(1000);
-        let label_width = if window.viewport_size().width < px(1100.) {
-            160.
-        } else {
-            192.
-        };
-        let heading = div()
+            .frozen
+            .as_deref()
+            .unwrap_or(&self.data)
+            .last_tick()
+            .unwrap_or(1000);
+        div()
             .flex()
-            .flex_none()
             .items_center()
-            .gap(px(12.))
-            .h(px(if compact { 54. } else { 68. }))
-            .child(
-                div()
-                    .text_size(px(21.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Activity"),
-            )
+            .gap(px(6.))
             .child(
                 kit::label(match offset {
                     Some(i) => {
@@ -156,12 +145,10 @@ impl Kounter {
                         }
                     }
                     _ if paused => "Paused".into(),
-                    _ if s.is_some() => "Click a graph to pin".to_owned(),
                     _ => String::new(),
                 })
                 .text_color(hsla(if paused { WARM } else { TEXT_2 })),
             )
-            .child(div().flex_1())
             .child(self.range_picker(cx))
             .child(
                 div()
@@ -186,9 +173,9 @@ impl Kounter {
                     .justify_center()
                     .gap(px(6.))
                     .h(px(32.))
-                    .w(px(89.))
+                    .w(px(if small { 32. } else { 86. }))
                     .rounded(CONTROL_RADIUS)
-                    .bg(hsla(if paused { TRACK } else { SURFACE_2 }))
+                    .bg(hsla(if paused { TRACK } else { SURFACE }))
                     .hover(|s| s.bg(hsla(KBD_LINE)))
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
@@ -201,9 +188,31 @@ impl Kounter {
                         })
                         .with_size(px(14.)),
                     )
-                    .child(if paused { "Resume" } else { "Pause" }),
-            );
+                    .when(!small, |d| d.child(if paused { "Resume" } else { "Pause" })),
+            )
+    }
 
+    pub(super) fn overview(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let d = self.history.frozen.as_deref().unwrap_or(&self.data);
+        let paused = self.history.frozen.is_some();
+        let compact = window.viewport_size().height < px(760.);
+        let short = window.viewport_size().height < px(570.);
+        let s = d.summary.as_ref();
+        let slots = d.samples(self.range.seconds()).max(2);
+        let offset = self
+            .history
+            .cursor
+            .or(self.history.pinned)
+            .map(|i| i.min(slots - 1));
+        let label_width = if window.viewport_size().width < px(800.) {
+            138.
+        } else {
+            164.
+        };
         let mut tracks = Vec::new();
         for page in [
             Page::Cpu,
@@ -243,21 +252,7 @@ impl Kounter {
             };
             let pct = |v: Option<f64>| v.map_or_else(|| DASH.to_owned(), format::percent);
             let (value, note) = match page {
-                Page::Cpu => (
-                    pct(reading(s.map(|s| s.cpu))),
-                    if offset.is_some() {
-                        "CPU usage".to_owned()
-                    } else {
-                        [
-                            s.and_then(|s| s.freq_mhz).map(format::ghz),
-                            s.and_then(|s| s.cpu_temp).map(|t| format!("{t:.0} °C")),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join("  ·  ")
-                    },
-                ),
+                Page::Cpu => (pct(reading(s.map(|s| s.cpu))), String::new()),
                 Page::Memory => {
                     let used = reading(s.map(|s| s.mem_percent()));
                     (
@@ -271,21 +266,7 @@ impl Kounter {
                         }),
                     )
                 }
-                Page::Gpu => (
-                    pct(reading(gpu.map(|g| g.load))),
-                    if offset.is_some() {
-                        "GPU usage".to_owned()
-                    } else {
-                        [
-                            gpu.and_then(|g| g.power).map(|p| format!("{p:.0} W")),
-                            gpu.and_then(|g| g.temp).map(|t| format!("{t:.0} °C")),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join("  ·  ")
-                    },
-                ),
+                Page::Gpu => (pct(reading(gpu.map(|g| g.load))), String::new()),
                 _ => {
                     let (a, b, verb) = if page == Page::Disks {
                         (
@@ -333,7 +314,13 @@ impl Kounter {
                 .flex()
                 .flex_col()
                 .justify_center()
-                .gap(px(if compact { 1. } else { 5. }))
+                .gap(px(if short {
+                    0.
+                } else if compact {
+                    2.
+                } else {
+                    5.
+                }))
                 .cursor_pointer()
                 .hover(|s| s.text_color(hsla(color)))
                 .on_click(cx.listener(move |this, _, w, cx| this.go(page, w, cx)))
@@ -344,8 +331,8 @@ impl Kounter {
                         .items_center()
                         .text_color(hsla(color))
                         .text_size(px(14.))
+                        .line_height(px(17.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(Icon::new(page.icon()).with_size(px(16.)))
                         .child(name)
                         .child(
                             Icon::new(IconName::ChevronRight)
@@ -353,8 +340,13 @@ impl Kounter {
                                 .text_color(hsla(MUTED)),
                         ),
                 )
-                .child(reading_label(value, compact))
-                .child(kit::label(note).truncate());
+                .child(
+                    reading_label(value, compact)
+                        .when(short, |d| d.line_height(px(24.)).text_size(px(20.))),
+                )
+                .when(!note.is_empty(), |d| {
+                    d.child(kit::label(note).line_height(px(15.)).truncate())
+                });
             let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
             let area = bounds.clone();
             let sample_at = move |x: Pixels| {
@@ -399,10 +391,13 @@ impl Kounter {
                     if this.data.summary.is_none() {
                         return;
                     }
-                    this.pause_history();
-                    this.history.pinned = Some(sample_at(event.position().x));
-                    this.history.cursor = None;
-                    cx.notify();
+                    let at = sample_at(event.position().x);
+                    if this.history.pinned == Some(at) {
+                        this.toggle_history(cx);
+                    } else {
+                        this.pin_sample(at);
+                        cx.notify();
+                    }
                 }))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     if !hovered && this.history.cursor.take().is_some() {
@@ -412,7 +407,12 @@ impl Kounter {
                 .child(
                     canvas(
                         move |b, _, _| bounds.set(b),
-                        |b, (), window, _| kit::paint_grid(b, window),
+                        |b, (), window, _| {
+                            let mut guide = b;
+                            guide.origin.y += guide.size.height * 0.5;
+                            guide.size.height = px(1.);
+                            window.paint_quad(gpui::fill(guide, hsla(GRID)));
+                        },
                     )
                     .absolute()
                     .inset_0()
@@ -453,28 +453,25 @@ impl Kounter {
                             .border_color(hsla(BG)),
                     )
                 })
-                .child(
-                    kit::label(
-                        if max == 100. && !matches!(page, Page::Disks | Page::Network) {
-                            "100%".to_owned()
-                        } else {
-                            format::rate(max.into()).replace(".0 ", " ")
-                        },
+                .when(matches!(page, Page::Disks | Page::Network), |d| {
+                    d.child(
+                        kit::label(format::rate(max.into()).replace(".0 ", " "))
+                            .absolute()
+                            .right(px(5.))
+                            .top(px(3.))
+                            .px(px(3.))
+                            .bg(alpha(BG, 0.78))
+                            .rounded(px(2.))
+                            .text_size(px(11.)),
                     )
-                    .absolute()
-                    .right(px(5.))
-                    .top(px(3.))
-                    .px(px(3.))
-                    .bg(alpha(BG, 0.78))
-                    .rounded(px(2.))
-                    .text_size(px(11.)),
-                );
+                });
             tracks.push(
                 div()
                     .flex_1()
                     .min_h_0()
-                    .border_t_1()
-                    .border_color(hsla(LINE))
+                    .when(page != Page::Cpu, |d| {
+                        d.border_t_1().border_color(hsla(LINE_SOFT))
+                    })
                     .flex()
                     .items_center()
                     .child(title)
@@ -489,19 +486,19 @@ impl Kounter {
                     ),
             );
         }
-        let step = self.range.seconds() / 6;
+        let step = self.range.seconds() / 2;
         let axis = div()
             .flex()
             .ml(px(label_width))
             .justify_between()
             .h(px(30.))
             .flex_none()
-            .children((0..=6).rev().map(|i| {
+            .children((0..=2).rev().map(|i| {
                 kit::label(if i == 0 {
                     if paused { "End".into() } else { "Now".into() }
                 } else {
                     let t = i * step;
-                    if step >= 60 {
+                    if t.is_multiple_of(60) {
                         format!("−{}m", t / 60)
                     } else if t >= 60 {
                         format!("−{}:{:02}", t / 60, t % 60)
@@ -514,8 +511,11 @@ impl Kounter {
             .size_full()
             .flex()
             .flex_col()
-            .px(px(26.))
-            .child(heading)
+            .px(px(if window.viewport_size().width < px(700.) {
+                16.
+            } else {
+                24.
+            }))
             .children(tracks)
             .child(axis)
     }

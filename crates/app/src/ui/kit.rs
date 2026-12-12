@@ -377,7 +377,14 @@ pub fn duo(a: (u32, Vec<f32>), b: (u32, Vec<f32>), slots: usize, floor: f32, hei
 }
 
 /// Cards in two columns, each card going to the shorter one; `weight` is a card's rough height.
-pub fn two_columns(mut cards: Vec<(usize, Div)>) -> Div {
+pub fn two_columns(mut cards: Vec<(usize, Div)>, window: &gpui::Window) -> Div {
+    if window.viewport_size().width < px(880.) {
+        return div()
+            .flex()
+            .flex_col()
+            .gap(GAP)
+            .children(cards.into_iter().map(|(_, c)| c));
+    }
     // One card alone takes the whole width rather than leaving half of it empty.
     if cards.len() == 1
         && let Some((_, card)) = cards.pop()
@@ -415,12 +422,13 @@ pub fn two_columns(mut cards: Vec<(usize, Div)>) -> Div {
 
 /// A message in place of a card's contents.
 pub fn empty(text: impl Into<SharedString>) -> Div {
-    div()
-        .py(px(28.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(label(text))
+    label(text)
+        .w_full()
+        .min_w_0()
+        .px(px(20.))
+        .py(px(24.))
+        .text_center()
+        .whitespace_normal()
 }
 
 /// `part` of `whole` as 0 to 1.

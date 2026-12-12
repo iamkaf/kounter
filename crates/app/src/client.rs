@@ -197,6 +197,11 @@ impl Series {
         self.0.len()
     }
 
+    /// Offset zero is the most recent sample.
+    pub(crate) fn sample_at_offset(&self, offset: usize) -> Option<f32> {
+        self.0.iter().rev().nth(offset).copied()
+    }
+
     /// The newest value.
     pub fn latest(&self) -> Option<f32> {
         self.0.back().copied()

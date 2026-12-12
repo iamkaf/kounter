@@ -13,7 +13,9 @@ use gpui::{
     App, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use gpui_component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_component::{Icon, IconName, Sizable as _, Size};
 use kounter_proto::ProcessInfo;
 use std::collections::{HashMap, HashSet};
@@ -24,6 +26,8 @@ const GRACE: Duration = Duration::from_secs(3);
 const ROW_HEIGHT: f32 = 34.;
 /// The details pane's width.
 const PANE_WIDTH: f32 = 338.;
+pub(super) const INLINE_INSPECTOR: f32 = 890.;
+const COMPACT_COLUMNS: &[Col] = &[Col::Name, Col::Cpu, Col::Memory, Col::Gpu, Col::Disk];
 
 /// The rows of the process table, and how they're laid out.
 pub struct ProcessTable {
@@ -43,6 +47,7 @@ pub struct ProcessTable {
     loaded: bool,
     /// The name column takes what the others leave.
     name_width: f32,
+    columns: &'static [Col],
     /// Extra width per resource column for inline usage bars.
     bar_width: f32,
     peaks: [f64; 4],
@@ -68,6 +73,7 @@ impl ProcessTable {
             selected: None,
             loaded: false,
             name_width: column_width(Col::Name),
+            columns: &Col::ALL,
             bar_width: 0.,
             peaks: [1.; 4],
         }
@@ -128,10 +134,6 @@ impl ProcessTable {
         }
     }
 
-    pub fn held(&self) -> bool {
-        self.hold
-    }
-
     pub fn pid_at(&self, row_ix: usize) -> Option<u32> {
         self.rows.get(row_ix).map(|r| r.pid)
     }
@@ -157,6 +159,12 @@ impl ProcessTable {
     }
 }
 
+fn refresh_rows(table: &mut TableState<ProcessTable>, cx: &mut Context<TableState<ProcessTable>>) {
+    table.delegate_mut().relayout();
+    reselect(table, cx);
+    cx.notify();
+}
+
 /// Point the table's selection at the selected process's row, wherever it is now.
 pub(super) fn reselect(
     state: &mut TableState<ProcessTable>,
@@ -180,15 +188,15 @@ fn column_width(c: Col) -> f32 {
         Col::Pid => 68.,
         Col::Cpu => 68.,
         Col::Memory => 86.,
-        Col::Gpu => 56.,
+        Col::Gpu => 62.,
         Col::Disk => 92.,
-        Col::Threads => 76.,
+        Col::Threads => 80.,
     }
 }
 
 impl TableDelegate for ProcessTable {
     fn columns_count(&self, _: &App) -> usize {
-        Col::ALL.len()
+        self.columns.len()
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -196,17 +204,7 @@ impl TableDelegate for ProcessTable {
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
-        let c = Col::ALL[col_ix];
-        let sort = match self.opts.sort {
-            Sort { column, descending } if column == c => {
-                if descending {
-                    ColumnSort::Descending
-                } else {
-                    ColumnSort::Ascending
-                }
-            }
-            _ => ColumnSort::Default,
-        };
+        let c = self.columns[col_ix];
         let width = match c {
             Col::Name => self.name_width,
             Col::Cpu | Col::Memory | Col::Disk | Col::Gpu => column_width(c) + self.bar_width,
@@ -219,56 +217,72 @@ impl TableDelegate for ProcessTable {
             } else {
                 56.
             }))
-            .sort(sort)
             .p_0()
     }
 
-    fn perform_sort(
-        &mut self,
-        col_ix: usize,
-        sort: ColumnSort,
-        window: &mut Window,
-        cx: &mut Context<TableState<Self>>,
-    ) {
-        let column = Col::ALL[col_ix];
-        self.opts.sort = match sort {
-            ColumnSort::Descending => Sort {
-                column,
-                descending: true,
-            },
-            ColumnSort::Ascending => Sort {
-                column,
-                descending: false,
-            },
-            ColumnSort::Default => Sort::default(),
-        };
-        self.relayout();
-        cx.defer_in(window, move |state, _, cx| {
-            // Back to the default: show the CPU column's arrow again.
-            if sort == ColumnSort::Default {
-                state.refresh(cx);
-            }
-            reselect(state, cx);
-        });
-    }
-
+    // Kit puts its sort handler only on the glyph. Own the entire header
+    // instead, including the space between the label and the direction arrow.
     fn render_th(
         &mut self,
         col_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let c = Col::ALL[col_ix];
+        let column = self.columns[col_ix];
+        let sort = self.opts.sort;
+        let active = sort.column == column;
+        let direction = if sort.descending {
+            "descending"
+        } else {
+            "ascending"
+        };
         div()
-            .pl(px(if c == Col::Name { 20. } else { 5. }))
+            .id(("sort", col_ix))
+            .debug_selector(move || format!("sort {}", column.label()))
+            .role(gpui::Role::Button)
+            .aria_label(if active {
+                format!("Sort by {}, {direction}", column.label())
+            } else {
+                format!("Sort by {}", column.label())
+            })
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .when(column != Col::Name, |d| d.flex_row_reverse())
+            .pl(px(if column == Col::Name { 20. } else { 3. }))
+            .pr(px(5.))
+            .cursor_pointer()
+            .hover(|d| d.bg(hsla(SURFACE_2)).text_color(hsla(TEXT)))
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(hsla(if self.opts.sort.column == c {
-                TEXT
-            } else {
-                MUTED
+            .text_color(hsla(if active { TEXT } else { MUTED }))
+            .child(column.label())
+            .when(active, |d| {
+                d.child(
+                    Icon::new(if sort.descending {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronUp
+                    })
+                    .with_size(px(14.)),
+                )
+            })
+            .on_click(cx.listener(move |state, _, _, cx| {
+                cx.stop_propagation();
+                let table = state.delegate_mut();
+                let current = table.opts.sort;
+                table.opts.sort = Sort {
+                    column,
+                    descending: if current.column == column {
+                        !current.descending
+                    } else {
+                        column.descending_first()
+                    },
+                };
+                refresh_rows(state, cx);
             }))
-            .child(c.label())
     }
 
     fn render_tr(
@@ -302,7 +316,7 @@ impl TableDelegate for ProcessTable {
             .text_size(px(13.))
             .when(exited, |d| d.opacity(0.45));
         let number = |d: Div| d.justify_end().whitespace_nowrap();
-        match Col::ALL[col_ix] {
+        match self.columns[col_ix] {
             Col::Name => {
                 let indent = 4. + f32::from(row.depth) * 20.;
                 let pid = row.pid;
@@ -403,7 +417,7 @@ impl TableDelegate for ProcessTable {
                 };
                 let share = (value / self.peaks[index]).clamp(0., 1.) as f32;
                 let cell = number(cell).when(value < 0., |d| d.text_color(hsla(MUTED)));
-                if self.bar_width > 0. {
+                if self.bar_width > 0. && self.opts.sort.column == c {
                     cell.when(value > 0., |d| {
                         d.justify_between()
                             .child(super::kit::meter(share, color, 4.).w(px(self.bar_width)))
@@ -411,9 +425,7 @@ impl TableDelegate for ProcessTable {
                     .child(text)
                     .into_any_element()
                 } else {
-                    cell.bg(alpha(color, share * 0.32))
-                        .child(text)
-                        .into_any_element()
+                    cell.child(text).into_any_element()
                 }
             }
             Col::Threads => number(cell)
@@ -427,7 +439,7 @@ impl TableDelegate for ProcessTable {
         let Some((_, p)) = self.info(row_ix) else {
             return String::new();
         };
-        match Col::ALL[col_ix] {
+        match self.columns[col_ix] {
             Col::Name => p.name.clone(),
             Col::Pid => p.pid.to_string(),
             Col::Cpu => format::percent(p.cpu),
@@ -491,10 +503,6 @@ impl ProcessesState {
             ended: None,
         }
     }
-}
-
-fn chip(id: &'static str, text: &'static str, on: bool) -> Stateful<Div> {
-    chip_frame(id, text, on).child(text)
 }
 
 /// A chip without its text, for chips that show more; `text` names it for tests.
@@ -616,20 +624,17 @@ impl Kounter {
 
     /// Give the name column whatever width the window leaves it.
     fn fit_columns(&self, window: &Window, cx: &mut Context<Self>) {
-        let others: f32 = Col::ALL
-            .iter()
-            .filter(|&&c| c != Col::Name)
-            .map(|&c| column_width(c))
-            .sum();
-        // Leave room for the table scrollbar.
-        let free = f32::from(window.viewport_size().width)
-            - if self.selected_process(cx).is_some() {
-                PANE_WIDTH
-            } else {
-                0.
-            }
-            - others
-            - 14.;
+        let mut available = f32::from(window.viewport_size().width);
+        if available >= INLINE_INSPECTOR && self.selected_process(cx).is_some() {
+            available -= PANE_WIDTH;
+        }
+        let columns = if available < 700. {
+            COMPACT_COLUMNS
+        } else {
+            &Col::ALL
+        };
+        let others: f32 = columns.iter().skip(1).map(|&c| column_width(c)).sum();
+        let free = available - others - 14.;
         let bar_width = if free >= 365. {
             ((free - 245.) / 5.).floor().min(155.)
         } else {
@@ -637,13 +642,120 @@ impl Kounter {
         };
         let width = (free - bar_width * 4.).max(column_width(Col::Name)).floor();
         let table = self.table.read(cx).delegate();
-        if table.name_width != width || table.bar_width != bar_width {
+        if table.name_width != width || table.bar_width != bar_width || table.columns != columns {
             self.table.update(cx, |t, cx| {
+                t.delegate_mut().columns = columns;
                 t.delegate_mut().name_width = width;
                 t.delegate_mut().bar_width = bar_width;
                 t.refresh(cx);
             });
         }
+    }
+
+    fn set_process_options(&mut self, change: impl FnOnce(&mut Options), cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            change(&mut table.delegate_mut().opts);
+            refresh_rows(table, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn process_controls(&self, small: bool, cx: &mut Context<Self>) -> Div {
+        let table = self.table.read(cx).delegate();
+        let opts = &table.opts;
+        let filters = [("Uses GPU", opts.gpu_only), ("Mine", opts.mine_only)];
+        let count = filters.iter().filter(|(_, enabled)| *enabled).count();
+        let view = opts.view;
+        let state = cx.entity();
+        let filters_state = state.clone();
+        let mut controls = div().flex().items_center().gap(px(4.));
+        if !small {
+            let (n, unit) = if count > 0 || !table.filter.is_empty() {
+                (table.rows.len(), "matches")
+            } else if view == View::Apps {
+                (
+                    table.rows.iter().filter(|row| row.depth == 0).count(),
+                    "apps",
+                )
+            } else {
+                (table.list.len(), "processes")
+            };
+            controls = controls.child(label(format!("{n} {unit}")).mr(px(12.)));
+        }
+        controls
+            .child(
+                div().debug_selector(|| "view menu".into()).child(
+                    Button::new("view")
+                        .ghost()
+                        .label(if small && view == View::Apps {
+                            "Apps"
+                        } else {
+                            view.label()
+                        })
+                        .dropdown_caret(true)
+                        .accessibility_label("Process view")
+                        .dropdown_menu_with_anchor(
+                            gpui::Anchor::TopRight,
+                            move |mut menu, window, _| {
+                                for option in View::ALL {
+                                    menu = menu.item(
+                                        PopupMenuItem::new(option.label())
+                                            .checked(view == option)
+                                            .on_click(window.listener_for(
+                                                &state,
+                                                move |this, _, _, cx| {
+                                                    this.set_process_options(
+                                                        |opts| opts.view = option,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    );
+                                }
+                                menu
+                            },
+                        ),
+                ),
+            )
+            .child(
+                div().debug_selector(|| "filter menu".into()).child(
+                    Button::new("filters")
+                        .ghost()
+                        .label(if count == 0 {
+                            "Filter".to_owned()
+                        } else {
+                            format!("Filter ({count})")
+                        })
+                        .dropdown_caret(true)
+                        .dropdown_menu_with_anchor(
+                            gpui::Anchor::TopRight,
+                            move |mut menu, window, _| {
+                                for (index, (name, enabled)) in filters.into_iter().enumerate() {
+                                    menu = menu.item(
+                                        PopupMenuItem::new(name).checked(enabled).on_click(
+                                            window.listener_for(
+                                                &filters_state,
+                                                move |this, _, _, cx| {
+                                                    this.set_process_options(
+                                                        |opts| {
+                                                            if index == 0 {
+                                                                opts.gpu_only = !opts.gpu_only;
+                                                            } else {
+                                                                opts.mine_only = !opts.mine_only;
+                                                            }
+                                                        },
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        ),
+                                    );
+                                }
+                                menu
+                            },
+                        ),
+                ),
+            )
     }
 
     pub(super) fn processes_page(
@@ -653,70 +765,6 @@ impl Kounter {
     ) -> impl IntoElement + use<> {
         self.fit_columns(window, cx);
         let table = self.table.read(cx).delegate();
-        let opts = &table.opts;
-        let status = if table.held() {
-            "Row order held while pointing".to_owned()
-        } else if !table.filter.is_empty() || opts.gpu_only || opts.mine_only {
-            format!("{} matches", table.rows.len())
-        } else {
-            format!("{} rows", table.rows.len())
-        };
-        let views = View::ALL.map(|view| {
-            chip(view.label(), view.label(), opts.view == view)
-                .border_0()
-                .h(px(27.))
-                .when(opts.view == view, |d| {
-                    d.bg(hsla(TRACK)).text_color(hsla(TEXT))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.table.update(cx, |t, cx| {
-                        t.delegate_mut().opts.view = view;
-                        t.delegate_mut().relayout();
-                        reselect(t, cx);
-                        cx.notify();
-                    });
-                    cx.notify();
-                }))
-        });
-        let toggle = |id, text, on: bool, set: fn(&mut Options)| {
-            chip(id, text, on).on_click(cx.listener(move |this, _, _, cx| {
-                this.table.update(cx, |t, cx| {
-                    set(&mut t.delegate_mut().opts);
-                    t.delegate_mut().relayout();
-                    reselect(t, cx);
-                    cx.notify();
-                });
-                cx.notify();
-            }))
-        };
-        let chips = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.))
-            .px(px(16.))
-            .py(px(9.))
-            .border_b_1()
-            .border_color(hsla(LINE_SOFT))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .rounded(CONTROL_RADIUS)
-                    .p(px(2.))
-                    .bg(hsla(SURFACE_2))
-                    .children(views),
-            )
-            .child(div().w(px(1.)).h(px(20.)).mx(px(4.)).bg(hsla(LINE)))
-            .child(toggle("gpu", "Uses GPU", opts.gpu_only, |o| {
-                o.gpu_only = !o.gpu_only
-            }))
-            .child(toggle("mine", "Mine", opts.mine_only, |o| {
-                o.mine_only = !o.mine_only
-            }))
-            .child(div().flex_1())
-            .child(label(status).truncate());
         let list = div()
             .id("process-list")
             .debug_selector(|| "process list".to_owned())
@@ -742,27 +790,32 @@ impl Kounter {
                     .bordered(false)
                     .accessibility_label("Processes"),
             );
-        div().size_full().flex().flex_col().child(chips).child(
+        let replace =
+            table.selected.is_some() && window.viewport_size().width < px(INLINE_INSPECTOR);
+        div().size_full().flex().flex_col().child(
             div()
                 .flex()
                 .flex_1()
                 .min_h_0()
-                .child(list)
-                .when_some(table.selected, |d, pid| d.child(self.details_pane(pid, cx))),
+                .when(!replace, |d| d.child(list))
+                .when_some(table.selected, |d, pid| {
+                    d.child(self.details_pane(pid, !replace, cx))
+                }),
         )
     }
 
     pub(super) fn details_pane(
         &self,
         pid: u32,
+        inline: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let pane = div()
             .id("details")
             .debug_selector(|| "inspector".to_owned())
             .bg(hsla(SURFACE))
-            .when(self.inspected.is_none(), |d| d.w(px(PANE_WIDTH)))
-            .when(self.inspected.is_some(), |d| d.w_full())
+            .when(inline, |d| d.w(px(PANE_WIDTH)))
+            .when(!inline, |d| d.w_full())
             .flex_none()
             .h_full()
             .border_l_1()
@@ -1147,7 +1200,7 @@ impl Kounter {
         }
     }
 
-    fn close_details(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_details(&mut self, cx: &mut Context<Self>) {
         if self.inspected.take().is_some() {
             self._detail = None;
             self.processes.pane = Pane::Buttons;

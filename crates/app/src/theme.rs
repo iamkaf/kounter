@@ -138,6 +138,9 @@ pub fn init(cx: &mut App) {
     c.muted = hsla(SURFACE_2);
     c.muted_foreground = hsla(MUTED);
     c.title_bar = hsla(SURFACE);
+    c.danger = hsla(0xC33C46);
+    c.danger_foreground = hsla(0xFFFFFF);
+    c.danger_active = hsla(0x9C2836);
     c.title_bar_border = hsla(LINE_SOFT);
     c.window_border = hsla(LINE);
     c.popover = hsla(SURFACE);

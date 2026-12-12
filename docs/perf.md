@@ -397,3 +397,22 @@ ranged from 11.4 to 18.1 ms on 0.4.0 and 10.9 to 20.5 ms on 0.5.0. The medians
 show no consistent slowdown across the three pages. This test excludes capture,
 PNG encoding, collector traffic and GPU presentation. It cannot establish a
 speedup or the live CPU budget.
+
+## Compact desktop layout, 0.6.0 (2026-12-11)
+
+Compared with 0.5.0 on the same machine, alternating build order over three
+rounds. Both debug examples used the same synthetic readings, a 1280×960 window
+and 2× scale. The new opening size is 1040×740. For each page, run the screenshot
+example with `KOUNTER_TIMING=1` and `--page` set to the page name. Values below
+are medians of three runs of 101 forced UI draws, in milliseconds.
+
+| Page | 0.5.0 | 0.6.0 |
+|---|---:|---:|
+| Overview | 7.58 | 7.14 |
+| Processes with inspector | 10.65 | 11.24 |
+| CPU | 14.46 | 13.62 |
+
+Processes took 0.59 ms longer at the median. Its individual runs ranged from
+10.38 to 10.73 ms on 0.5.0 and from 10.36 to 13.71 ms on 0.6.0. This comparison
+measures UI thread wall time. It excludes startup, GPU presentation, image
+encoding and the live collector. No live Plasma CPU measurement was taken.

@@ -1,12 +1,14 @@
 //! A live ranking next to the graphs. Opening details keeps the graph and time range in place.
 use super::{Kounter, TOP_ROWS, kit};
 use crate::procs::Column;
-use crate::{client::Status, format, theme::*};
+use crate::{client::Data, format, theme::*};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement,
     Styled, Window, div, px,
 };
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{Icon, IconName, Sizable as _};
 use kounter_proto::{ProcessInfo, sort};
 
@@ -67,56 +69,101 @@ impl Rank {
 }
 
 impl Kounter {
-    pub(super) fn ranking(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let width = (f32::from(window.viewport_size().width) * 0.29).clamp(312., 420.);
-        let side = div()
-            .w(px(width))
+    /// On narrow windows let either the graphs or the process list use the full width.
+    pub(super) fn ranking_toggle(&self, cx: &mut Context<Self>) -> impl gpui::IntoElement + use<> {
+        let open = self.ranking_open;
+        let title = if open {
+            self.page.label()
+        } else if self.history.frozen.is_some() && self.history.recording().is_none() {
+            "Compare with now"
+        } else {
+            "Top processes"
+        };
+        div()
+            .id("toggle-ranking")
+            .debug_selector(|| "toggle ranking".into())
+            .role(gpui::Role::Button)
+            .aria_label(title)
             .flex_none()
-            .h_full()
-            .border_l_1()
+            .h(px(40.))
+            .px(px(16.))
+            .border_t_1()
+            .border_color(hsla(LINE))
+            .bg(hsla(SURFACE))
+            .text_color(hsla(TEXT_2))
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .hover(|d| d.bg(hsla(SURFACE_2)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.ranking_open = !this.ranking_open;
+                if this.inspected.is_some() {
+                    this.close_details(cx);
+                }
+                cx.notify();
+            }))
+            .child(title)
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronUp
+                })
+                .with_size(px(16.)),
+            )
+    }
+
+    pub(super) fn ranking(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let width = f32::from(window.viewport_size().width);
+        let narrow = width < super::SIDE_BY_SIDE;
+        let side = div()
+            .debug_selector(|| "ranking panel".into())
+            .flex_none()
+            .when(narrow, |d| d.size_full())
+            .when(!narrow, |d| {
+                d.w(px((width * 0.285).clamp(312., 392.)))
+                    .h_full()
+                    .border_l_1()
+            })
             .border_color(hsla(LINE))
             .bg(hsla(SURFACE))
             .flex()
             .flex_col();
         if let Some(pid) = self.inspected {
-            return side.child(self.details_pane(pid, cx));
+            return side.child(self.details_pane(pid, false, cx));
         }
         let by = self.rank;
-        let tabs = [Rank::Cpu, Rank::Memory, Rank::Gpu, Rank::Disk].map(|rank| {
-            let active = rank == by;
-            div()
-                .id(("rank", rank as usize))
-                .role(gpui::Role::RadioButton)
-                .aria_label(rank.label())
-                .aria_toggled(active.into())
-                .debug_selector(move || format!("rank {}", rank.label()))
-                .flex_1()
-                .flex()
-                .justify_center()
-                .items_center()
-                .h(px(29.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .when(active, |d| d.bg(hsla(TRACK)).text_color(hsla(TEXT)))
-                .when(!active, |d| {
-                    d.text_color(hsla(MUTED))
-                        .hover(|s| s.text_color(hsla(TEXT)))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.rank != rank {
-                        this.rank = rank;
-                        this.history = super::overview::HistoryView::default();
-                        if this.proxy.is_some() {
-                            this.data.processes.clear();
-                        }
-                        this.refresh(cx);
-                        cx.notify();
+        let view = cx.entity();
+        let picker = div().debug_selector(|| "ranking metric".into()).child(
+            Button::new("rank")
+                .ghost()
+                .label(by.label())
+                .dropdown_caret(true)
+                .accessibility_label("Rank processes by")
+                .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, window, _| {
+                    for rank in [Rank::Cpu, Rank::Memory, Rank::Gpu, Rank::Disk] {
+                        menu = menu.item(
+                            PopupMenuItem::new(rank.label())
+                                .checked(rank == by)
+                                .on_click(window.listener_for(&view, move |this, _, _, cx| {
+                                    if this.rank != rank {
+                                        this.rank = rank;
+                                        this.history = super::overview::HistoryView::default();
+                                        if this.proxy.is_some() {
+                                            this.data.processes.clear();
+                                        }
+                                        this.refresh(cx);
+                                        cx.notify();
+                                    }
+                                })),
+                        );
                     }
-                }))
-                .child(rank.label())
-        });
+                    menu
+                }),
+        );
         let paused = self.history.frozen.is_some();
         let recording = self.history.recording();
         let source = if paused {
@@ -147,9 +194,9 @@ impl Kounter {
                 .flex_col()
                 .justify_center()
                 .gap(px(7.))
-                .h(px(52.))
+                .h(px(55.))
                 .flex_none()
-                .px(px(22.))
+                .px(px(20.))
                 .when(!paused, |row| {
                     row.role(gpui::Role::Button)
                         .aria_label(format!("Inspect {}, PID {pid}", p.name))
@@ -176,13 +223,6 @@ impl Kounter {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(p.name.clone()),
                         )
-                        .child(
-                            kit::mono()
-                                .flex_none()
-                                .text_size(px(11.))
-                                .text_color(hsla(MUTED))
-                                .child(pid.to_string()),
-                        )
                         .child(div().flex_1())
                         .child(
                             div()
@@ -194,76 +234,50 @@ impl Kounter {
                 )
                 .child(kit::meter((by.value(p) / peak) as f32, by.color(), 3.))
         });
+        let missing = paused && recording.is_none();
+        let body = div()
+            .id(("ranking", by as usize))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .when(!missing, |d| d.children(rows))
+            .when(list.is_empty() && !missing, |d| {
+                d.child(kit::empty(if self.data.summary.is_none() {
+                    "Connecting…"
+                } else if by == Rank::Gpu {
+                    "No GPU processes"
+                } else {
+                    "No processes"
+                }))
+            })
+            .when_some(
+                self.history.frozen.as_deref().filter(|_| missing),
+                |d, snapshot| {
+                    let offset = self.history.pinned.or(self.history.cursor).unwrap_or(0);
+                    d.child(comparison(snapshot, &self.data, offset))
+                },
+            );
         side.child(
             div()
-                .px(px(22.))
-                .pt(px(20.))
-                .pb(px(9.))
+                .h(px(60.))
+                .flex_none()
+                .pl(px(20.))
+                .pr(px(14.))
                 .flex()
-                .flex_col()
-                .gap(px(15.))
+                .items_center()
+                .justify_between()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(18.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Top processes"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(px(12.))
-                                .text_color(hsla(MUTED))
-                                .when(paused, |d| d.text_color(hsla(WARM)).child("Snapshot"))
-                                .when(!paused && self.data.status == Status::Running, |d| {
-                                    d.child(div().size(px(6.)).rounded_full().bg(hsla(OK)))
-                                        .child("Live")
-                                }),
-                        ),
+                        .text_size(px(17.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if missing { "Usage" } else { "Top processes" }),
                 )
-                .when(paused, |d| {
-                    d.child(kit::label(format!(
-                        "Ranked by {} at the selected time",
-                        by.label()
-                    )))
-                })
-                .when(!paused, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .rounded(px(7.))
-                            .p(px(3.))
-                            .bg(hsla(BG))
-                            .children(tabs),
-                    )
+                .when(!paused, |d| d.child(picker))
+                .when(paused && !missing, |d| {
+                    d.child(kit::label(by.label()).pr(px(6.)))
                 }),
         )
-        .child(
-            div()
-                .id(("ranking", by as usize))
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .children(rows)
-                .when(list.is_empty(), |d| {
-                    d.p(px(16.))
-                        .child(kit::empty(if paused && recording.is_none() {
-                            "No recording here. Overview saves one minute of the active ranking."
-                        } else if self.data.summary.is_none() {
-                            "Waiting for the collector…"
-                        } else if by == Rank::Gpu {
-                            "No GPU processes"
-                        } else {
-                            "No processes"
-                        }))
-                }),
-        )
+        .child(body)
         .child(
             div()
                 .id("all-processes")
@@ -275,7 +289,7 @@ impl Kounter {
                 .justify_between()
                 .border_t_1()
                 .border_color(hsla(LINE))
-                .px(px(22.))
+                .px(px(20.))
                 .h(px(50.))
                 .flex_none()
                 .text_color(hsla(link()))
@@ -293,18 +307,75 @@ impl Kounter {
                     this.all_processes(column, window, cx);
                 }))
                 .child(if paused {
-                    "View live processes".to_owned()
+                    "Live processes"
                 } else {
-                    self.data
-                        .summary
-                        .as_ref()
-                        .and_then(|s| s.processes)
-                        .map_or_else(
-                            || "All processes".to_owned(),
-                            |n| format!("View all {n} processes"),
-                        )
+                    "All processes"
                 })
                 .child(Icon::new(IconName::ArrowRight).with_size(px(16.))),
         )
     }
+}
+
+/// A collector may have hours of resource history before this window acquired
+/// its first process list. Compare real readings without attributing them to a PID.
+fn comparison(then: &Data, now: &Data, offset: usize) -> Div {
+    let rows = [
+        ("CPU", &then.cpu, &now.cpu, false),
+        ("Memory", &then.mem, &now.mem, false),
+        ("GPU", &then.gpu, &now.gpu, false),
+        ("Disk read", &then.disk_read, &now.disk_read, true),
+        ("Disk write", &then.disk_write, &now.disk_write, true),
+        ("Download", &then.net_down, &now.net_down, true),
+        ("Upload", &then.net_up, &now.net_up, true),
+    ];
+    let value = |s: String| div().text_right().flex_1().child(s);
+    let mut panel = div()
+        .debug_selector(|| "usage comparison".into())
+        .w_full()
+        .px(px(20.))
+        .flex()
+        .flex_col()
+        .text_size(px(13.))
+        .child(
+            div()
+                .flex()
+                .pb(px(8.))
+                .text_color(hsla(MUTED))
+                .child(div().w(px(76.)))
+                .child(value("Then".into()))
+                .child(value("Now".into())),
+        );
+    for (name, past, current, rate) in rows {
+        if past.is_empty() && current.is_empty() {
+            continue;
+        }
+        let reading = |n: Option<f32>| {
+            n.map_or_else(
+                || kit::DASH.to_owned(),
+                |n| {
+                    if rate {
+                        format::rate(n.into())
+                    } else {
+                        format::percent(n.into())
+                    }
+                },
+            )
+        };
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(42.))
+                .border_t_1()
+                .border_color(hsla(LINE))
+                .child(div().w(px(76.)).text_color(hsla(TEXT_2)).child(name))
+                .child(value(reading(past.sample_at_offset(offset))))
+                .child(value(reading(current.latest())).text_color(hsla(MUTED))),
+        );
+    }
+    panel.child(
+        kit::label("No process data for this time")
+            .debug_selector(|| "missing ranking".into())
+            .pt(px(20.)),
+    )
 }

@@ -23,6 +23,15 @@ fn click(cx: &mut VisualTestContext, selector: &str) {
     cx.run_until_parked();
 }
 
+fn choose(cx: &mut VisualTestContext, menu: &str, index: usize) {
+    click(cx, menu);
+    for _ in 0..=index {
+        cx.simulate_keystrokes("down");
+    }
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+}
+
 #[gpui::test]
 fn slash_focuses_the_filter_and_then_types(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
@@ -51,12 +60,12 @@ fn slash_focuses_the_filter_and_then_types(cx: &mut TestAppContext) {
 fn tabs_and_range_respond_to_clicks(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
 
-    click(cx, "range 1 h");
+    choose(cx, "time range", 2);
     assert_eq!(cx.read(|cx| view.read(cx).range()), Range::Hour);
-    click(cx, "range 5 min");
+    choose(cx, "time range", 1);
     assert_eq!(cx.read(|cx| view.read(cx).range()), Range::FiveMinutes);
 
-    click(cx, "nav Memory");
+    choose(cx, "hardware menu", 1);
     assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Memory);
     click(cx, "nav Overview");
     assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Overview);
@@ -65,7 +74,7 @@ fn tabs_and_range_respond_to_clicks(cx: &mut TestAppContext) {
 #[gpui::test]
 fn every_page_opens_from_the_tabs(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
-    for (name, page) in [
+    for (i, (name, page)) in [
         ("Processes", Page::Processes),
         ("CPU", Page::Cpu),
         ("Memory", Page::Memory),
@@ -75,8 +84,15 @@ fn every_page_opens_from_the_tabs(cx: &mut TestAppContext) {
         ("Sensors", Page::Sensors),
         ("Settings", Page::Settings),
         ("Overview", Page::Overview),
-    ] {
-        click(cx, &format!("nav {name}"));
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if (1..=6).contains(&i) {
+            choose(cx, "hardware menu", i - 1);
+        } else {
+            click(cx, &format!("nav {name}"));
+        }
         assert_eq!(cx.read(|cx| view.read(cx).page()), page);
     }
     // A metric label leads to its page.
@@ -184,11 +200,11 @@ fn tree_expands_and_views_switch(cx: &mut TestAppContext) {
     click(cx, "toggle 10");
     assert_eq!(rows(cx), vec![10, 11, 20]);
 
-    click(cx, "chip Flat");
+    choose(cx, "view menu", 1);
     assert_eq!(rows(cx), vec![10, 11, 20]);
-    click(cx, "chip Apps only");
+    choose(cx, "view menu", 2);
     assert!(rows(cx).is_empty());
-    click(cx, "chip Tree");
+    choose(cx, "view menu", 0);
     click(cx, "toggle 10");
     assert_eq!(rows(cx), vec![10, 20]);
 
@@ -382,7 +398,7 @@ fn compare_history_and_inspect_without_leaving_overview(cx: &mut TestAppContext)
     assert!(cx.debug_bounds("pause history").is_some());
     cx.simulate_keystrokes("space escape");
     assert!(cx.debug_bounds("pause history").is_some());
-    click(cx, "rank Memory");
+    choose(cx, "ranking metric", 1);
     click(cx, "ranked 33");
     assert_eq!(cx.read(|cx| view.read(cx).selected_process(cx)), Some(33));
     assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Overview);
@@ -436,7 +452,7 @@ fn pinning_a_spike_replays_only_the_matching_sample(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("ranked 77").is_some());
     cx.simulate_keystrokes("space");
     assert!(cx.debug_bounds("recorded 77").is_some());
-    assert!(cx.debug_bounds("rank GPU").is_none());
+    assert!(cx.debug_bounds("ranking metric").is_none());
     let mid = cx.debug_bounds("plot CPU").unwrap().center();
     cx.simulate_mouse_move(mid, None, Modifiers::none());
     cx.run_until_parked();
@@ -448,10 +464,18 @@ fn pinning_a_spike_replays_only_the_matching_sample(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("history cursor").is_some());
     cx.simulate_keystrokes("escape");
     assert!(cx.debug_bounds("ranked 77").is_some());
-    click(cx, "range 1 h");
+    choose(cx, "time range", 2);
     click(cx, "plot CPU");
+    let side = cx.debug_bounds("ranking panel").unwrap();
+    let notice = cx.debug_bounds("missing ranking").unwrap();
+    assert!(notice.left() >= side.left() + gpui::px(19.));
+    assert!(notice.right() <= side.right() - gpui::px(19.));
     assert!(cx.debug_bounds("recorded 44").is_none());
     assert!(cx.debug_bounds("ranked 77").is_none());
+    click(cx, "plot CPU");
+    assert!(cx.debug_bounds("usage comparison").is_none());
+    assert!(cx.debug_bounds("pause history").is_some());
+    click(cx, "plot CPU");
     click(cx, "resume history");
     assert!(cx.debug_bounds("ranked 77").is_some());
 }
@@ -459,7 +483,7 @@ fn pinning_a_spike_replays_only_the_matching_sample(cx: &mut TestAppContext) {
 #[gpui::test]
 fn sensors_filter_across_chips(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
-    click(cx, "nav Sensors");
+    choose(cx, "hardware menu", 5);
     let data = Data {
         sensors: ["temperature", "fan"]
             .map(|kind| kounter_proto::SensorInfo {
@@ -480,4 +504,108 @@ fn sensors_filter_across_chips(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("sensor temperature").is_none());
     click(cx, "chip All");
     assert!(cx.debug_bounds("sensor temperature").is_some());
+}
+
+#[gpui::test]
+fn sort_by_clicking_anywhere_on_the_heading(cx: &mut TestAppContext) {
+    let mut large = process(30, 1, "beta", 2.);
+    large.memory = 64 << 20;
+    let (view, cx) = open_processes(cx, vec![large, process(10, 1, "alpha", 17.)]);
+    let rows = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).process_rows(cx));
+    assert_eq!(rows(cx), vec![10, 30]);
+    let head = cx.debug_bounds("sort Memory").unwrap();
+    assert!(head.size.height >= gpui::px(35.) && head.size.width >= gpui::px(85.));
+    // Leave the divider drag handles free on either side.
+    for (at, order) in [
+        (
+            head.origin + gpui::point(gpui::px(9.), gpui::px(3.)),
+            vec![30, 10],
+        ),
+        (
+            head.bottom_right() - gpui::point(gpui::px(9.), gpui::px(3.)),
+            vec![10, 30],
+        ),
+    ] {
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(rows(cx), order);
+    }
+    click(cx, "sort Name");
+    assert_eq!(rows(cx), vec![10, 30]);
+    click(cx, "sort Name");
+    assert_eq!(rows(cx), vec![30, 10]);
+}
+
+#[gpui::test]
+fn minimum_window_fits_the_table_and_inspector(cx: &mut TestAppContext) {
+    let (_, cx) = open_processes(cx, vec![process(10, 1, "editor", 5.)]);
+    cx.simulate_resize(gpui::size(gpui::px(560.), gpui::px(500.)));
+    cx.run_until_parked();
+    let table = cx.debug_bounds("process list").unwrap();
+    assert!(cx.debug_bounds("sort Disk").unwrap().right() <= table.right());
+    assert!(cx.debug_bounds("sort Threads").is_none());
+    click(cx, "process 10");
+    assert_eq!(
+        cx.debug_bounds("inspector").unwrap().size.width,
+        table.size.width
+    );
+    click(cx, "close inspector");
+    assert!(cx.debug_bounds("process 10").is_some());
+    click(cx, "nav Overview");
+    let toggle = cx.debug_bounds("toggle ranking").unwrap();
+    assert!(toggle.top() >= cx.debug_bounds("plot Network").unwrap().bottom());
+    assert!(toggle.bottom() <= gpui::px(500.));
+    click(cx, "toggle ranking");
+    assert_eq!(
+        cx.debug_bounds("ranking panel").unwrap().size.width,
+        table.size.width
+    );
+    click(cx, "toggle ranking");
+    assert!(cx.debug_bounds("plot CPU").is_some());
+}
+
+#[gpui::test]
+fn client_title_bar_has_square_controls_and_room_for_search(cx: &mut TestAppContext) {
+    let (_, cx) = open(cx);
+    let window = cx.update(|window, _| window.window_handle());
+    cx.simulate_resize(gpui::size(gpui::px(560.), gpui::px(500.)));
+    cx.simulate_window_decorations_change(
+        window,
+        gpui::Decorations::Client {
+            tiling: Default::default(),
+        },
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    // The title's content area and the three fixed-width GPUI controls share the same height.
+    let title = cx.debug_bounds("title content").unwrap();
+    let search = cx.debug_bounds("find process").unwrap();
+    assert_eq!(title.size.height, gpui::px(34.));
+    assert!(search.left() > title.right());
+    assert!(search.right() <= gpui::px(560. - 34. * 3.), "{search:?}");
+}
+
+#[gpui::test]
+fn view_and_filter_fit_at_minimum_width(cx: &mut TestAppContext) {
+    let mut gpu = process(20, 1, "gpu", 3.);
+    gpu.gpu = 50.;
+    let (view, cx) = open_processes(cx, vec![process(10, 1, "editor", 5.), gpu]);
+    cx.simulate_resize(gpui::size(gpui::px(560.), gpui::px(500.)));
+    cx.run_until_parked();
+    choose(cx, "filter menu", 0);
+    assert_eq!(cx.read(|cx| view.read(cx).process_rows(cx)), vec![20]);
+    choose(cx, "view menu", 2);
+    choose(cx, "filter menu", 1);
+    assert!(cx.debug_bounds("nav Settings").unwrap().right() <= gpui::px(560.));
+    assert!(
+        cx.debug_bounds("hardware menu").unwrap().right()
+            <= cx.debug_bounds("view menu").unwrap().left()
+    );
+    choose(cx, "view menu", 1);
+    choose(cx, "filter menu", 0);
+    assert_eq!(cx.read(|cx| view.read(cx).process_rows(cx)), vec![10, 20]);
 }

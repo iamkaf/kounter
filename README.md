@@ -55,10 +55,12 @@ Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
   same instant. Click a metric name to open its page.
 - **Investigate a spike** by clicking the graph. While Overview is open, Kounter
   remembers up to one minute of the selected process ranking in memory. Pinned
-  rankings are read-only. Press Escape to return to live readings.
+  rankings are read-only. For older samples, the panel compares readings then and
+  now. Click the same point again or press Escape to resume.
 - **Top processes** ranks by CPU, memory, GPU or disk. Select a live row to inspect
-  it alongside the graphs. View all opens the full list sorted by that metric.
-- **Hardware pages** show more detail for each part of the machine.
+  it alongside the graphs. **All processes** opens the full list sorted by that metric.
+  In narrow windows, open **Top processes** from the bottom of the window.
+- **Hardware** opens a menu of detailed views.
   - **CPU** shows load, clock, temperature, load average and a graph per thread.
   - **Memory:** what's used, cached and free, and swap.
   - **GPU:** load, video memory, temperature, power and clock.
@@ -67,9 +69,9 @@ Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
   - **Network:** each interface's traffic, totals and addresses.
   - **Sensors** groups readings by chip. Filter by temperature, fan speed, power,
     voltage or current to compare devices.
-- **A Processes screen:** tree, flat and per-app views, filters, a details pane, and
-  suspend, priority and end-process actions. Select a row to open its details. Close the
-  pane with the × button or Escape to give the table the full width again.
+- **Processes** has tree, flat and per-app views. Click a column heading to sort,
+  then click again to reverse the order. Select a row for details, priority, suspend
+  and end-process actions. Press Escape to return to the list.
 - **Panel widgets you can read from across the room:** one per metric, all solid bars, in
   the color you choose. Click one for a minute of history and the busiest processes.
 - **Tray icons:** for desktops without Plasma's panel.
@@ -143,7 +145,7 @@ to add the service, the desktop entries and the panel widget.
   CPU, and whether memory, GPU and network show their second bar.
 - **Tray icons:** start **Kounter Tray Icons** from the launcher.
   `kounter-tray --only cpu,gpu` shows fewer icons.
-- Press `/` or `Ctrl+F` to find a process, or `Ctrl+1` through `Ctrl+8` to switch tabs.
+- Press `/` or `Ctrl+F` to find a process, or `Ctrl+1` through `Ctrl+8` to switch pages.
   On Overview, `Space` pauses or resumes the graphs. In process details, `Delete` asks
   to end the selected process, `Enter` confirms and `Escape` backs out.
 

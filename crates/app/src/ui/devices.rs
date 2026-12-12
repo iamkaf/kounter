@@ -226,7 +226,11 @@ impl Kounter {
             .child(div().h(px(6.)))
     }
 
-    pub(super) fn network_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn network_page(
+        &self,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let d = &self.data;
         let s = d.summary.as_ref();
         let slots = self.range_slots();
@@ -290,8 +294,12 @@ impl Kounter {
                         200.,
                     )),
             )
-            .when(!cards.is_empty(), |p| p.child(kit::two_columns(cards)))
-            .when(!others.is_empty(), |p| p.child(other_interfaces(&others)))
+            .when(!cards.is_empty(), |p| {
+                p.child(kit::two_columns(cards, window))
+            })
+            .when(!others.is_empty(), |p| {
+                p.child(other_interfaces(&others, window))
+            })
     }
 
     fn interface_card(&self, i: &InterfaceInfo, up_color: u32) -> Div {
@@ -385,7 +393,11 @@ impl Kounter {
             })
     }
 
-    pub(super) fn sensors_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn sensors_page(
+        &self,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let d = &self.data;
         let mut chips: Vec<(String, Vec<&SensorInfo>)> = Vec::new();
         let filters = div().flex().items_center().gap(px(6.)).children(
@@ -434,22 +446,19 @@ impl Kounter {
             .map(|(chip, list)| (list.len() + 2, self.chip_card(chip, &list)))
             .collect();
         kit::page()
-            .child(page_head(
-                "Sensors",
-                subtitle,
-                Some(filters.into_any_element()),
-            ))
+            .child(page_head("Sensors", subtitle, None))
+            .child(filters.flex_wrap())
             .map(|p| {
                 if cards.is_empty() {
                     p.child(card().child(kit::empty(if self.sensor_kind.is_some() {
-                        "No readings in this category. Choose All to see every sensor."
+                        "No readings"
                     } else if d.summary.is_some() {
                         "No sensors reported."
                     } else {
                         "Waiting for the collector…"
                     })))
                 } else {
-                    p.child(kit::two_columns(cards))
+                    p.child(kit::two_columns(cards, window))
                 }
             })
     }
@@ -620,7 +629,8 @@ fn state_pill(state: &str) -> Div {
 }
 
 /// Disconnected and virtual interfaces, one row each.
-fn other_interfaces(list: &[&InterfaceInfo]) -> impl IntoElement {
+fn other_interfaces(list: &[&InterfaceInfo], window: &gpui::Window) -> impl IntoElement {
+    let narrow = window.viewport_size().width < px(820.);
     let header = ["Interface", "Kind", "Down", "Up", "Received", "Sent"];
     let cell = |i: usize| {
         let d = div().px(px(12.)).min_w_0();
@@ -630,7 +640,7 @@ fn other_interfaces(list: &[&InterfaceInfo]) -> impl IntoElement {
                 .flex_basis(px(0.))
                 .pl(px(16.))
                 .font_features(kit::words()),
-            1 => d.w(px(170.)).flex_none(),
+            1 => d.w(px(if narrow { 156. } else { 170. })).flex_none(),
             _ => d.w(px(110.)).flex_none().text_right(),
         }
     };
@@ -649,6 +659,7 @@ fn other_interfaces(list: &[&InterfaceInfo]) -> impl IntoElement {
                 cells
                     .into_iter()
                     .enumerate()
+                    .filter(|(n, _)| !narrow || *n < 4)
                     .map(|(n, text)| cell(n).truncate().child(text)),
             )
     };

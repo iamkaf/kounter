@@ -94,12 +94,15 @@ def main():
         time.sleep(1)
         wt.portal_start()
         home = wt.cursor()
-        wt.move_to(170, 68)  # Processes tab
+        wt.move_to(154, 58)  # Processes tab
         wt.click()
         time.sleep(1)
-        wt.move_to(92, 114)  # "Flat": every process in one list, as System Monitor shows them
+        wt.move_to(800, 58)  # Open the process view menu.
         wt.click()
-        wt.move_to(300, 27)  # Kounter's title bar, over neither list
+        wt.key("down")
+        wt.key("down")
+        wt.key("enter")  # Flat, as in System Monitor.
+        wt.move_to(300, 17)  # Kounter's title bar, over neither list
         time.sleep(2)
 
         sm, coll = bus_pid(SM), bus_pid("io.github.iamkaf.Kounter")

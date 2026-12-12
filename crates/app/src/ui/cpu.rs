@@ -12,7 +12,11 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{Context, Div, FontWeight, IntoElement, ParentElement, Styled, div, px};
 
 impl Kounter {
-    pub(super) fn cpu_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn cpu_page(
+        &self,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let d = &self.data;
         let s = d.summary.as_ref();
         let slots = self.range_slots();
@@ -66,15 +70,16 @@ impl Kounter {
                         156.,
                     )),
             )
-            .child(self.threads_card())
+            .child(self.threads_card(window))
     }
 
     /// A small graph for each hardware thread.
-    fn threads_card(&self) -> impl IntoElement {
+    fn threads_card(&self, window: &gpui::Window) -> impl IntoElement {
         let d = &self.data;
         let slots = samples(THREAD_HISTORY_SECS, d.last_tick().unwrap_or(1000));
         let n = d.threads.len();
         let columns = match n {
+            _ if window.viewport_size().width < px(1050.) => 4,
             0..=8 => 4,
             9..=24 => 6,
             _ => 8,
@@ -152,8 +157,7 @@ impl Kounter {
             return kit::page()
                 .child(page_head("GPU", "", None))
                 .child(card().child(kit::empty(if s.is_some() {
-                    "The collector found no GPU it can read. It reads NVIDIA cards, through \
-                     the driver's NVML library, for now."
+                    "No supported GPU found"
                 } else {
                     "Waiting for the collector…"
                 })));

@@ -10,7 +10,6 @@ mod processes;
 mod ranking;
 
 use crate::client::{self, Data, Processes, Status, Want};
-use crate::format;
 use crate::theme::*;
 use futures_util::StreamExt as _;
 use futures_util::future::{Either, select};
@@ -21,7 +20,9 @@ use gpui::{
     PathBuilder, PathStyle, Render, SharedString, StatefulInteractiveElement, StrokeOptions,
     Styled, Subscription, Task, WeakEntity, Window, canvas, div, point, px,
 };
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::table::{TableDelegate as _, TableEvent, TableState};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName, Sizable as _, TitleBar};
@@ -38,6 +39,7 @@ pub mod processes_pane {
 }
 
 const TOP_ROWS: u32 = 16;
+const SIDE_BY_SIDE: f32 = 940.;
 /// How long to wait for a Tick before asking the collector directly.
 const TICK_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long to wait before trying again to reach a collector that didn't answer.
@@ -133,6 +135,7 @@ pub struct Kounter {
     page: Page,
     range: Range,
     rank: Rank,
+    ranking_open: bool,
     sensor_kind: Option<&'static str>,
     inspected: Option<u32>,
     history: overview::HistoryView,
@@ -206,7 +209,8 @@ impl Kounter {
         let table = cx.new(|cx| {
             TableState::new(ProcessTable::new(uid), window, cx)
                 .col_movable(false)
-                .sortable(true)
+                .col_selectable(false)
+                .sortable(false)
         });
         let subscriptions = vec![
             cx.subscribe(&table, |this, table, event: &TableEvent, cx| {
@@ -224,6 +228,9 @@ impl Kounter {
             cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
                 // The collector filters: fetch the list for the new filter now.
                 if matches!(event, InputEvent::Change) {
+                    if this.page == Page::Processes && this.selected_process(cx).is_some() {
+                        this.close_details(cx);
+                    }
                     this.refresh(cx);
                 }
             }),
@@ -239,6 +246,7 @@ impl Kounter {
             page: Page::Overview,
             range: Range::Minute,
             rank: Rank::Cpu,
+            ranking_open: false,
             sensor_kind: None,
             inspected: None,
             history: overview::HistoryView::default(),
@@ -322,8 +330,16 @@ impl Kounter {
 
     /// Show `page`.
     pub fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == page && self.ranking_open {
+            self.ranking_open = false;
+            if self.inspected.is_some() {
+                self.close_details(cx);
+            }
+            cx.notify();
+        }
         if self.page != page {
             self.page = page;
+            self.ranking_open = false;
             self.history = overview::HistoryView::default();
             self.inspected = None;
             self._detail = None;
@@ -497,6 +513,12 @@ impl Kounter {
             cx.stop_propagation();
             return;
         }
+        if key == "escape" && self.ranking_open && window.viewport_size().width < px(SIDE_BY_SIDE) {
+            self.ranking_open = false;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if self.filter_focused(window, cx) {
             return;
         }
@@ -642,8 +664,10 @@ fn logo() -> impl IntoElement {
 // Title bar and navigation
 
 impl Kounter {
-    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let brand = div()
+            .debug_selector(|| "title content".into())
+            .h_full()
             .flex()
             .items_center()
             .gap(px(9.))
@@ -654,21 +678,23 @@ impl Kounter {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Kounter"),
             )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(hsla(MUTED))
-                    .max_w(px(220.))
-                    .truncate()
-                    .child(self.hostname.clone()),
-            );
+            .when(window.viewport_size().width >= px(800.), |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(hsla(MUTED))
+                        .max_w(px(180.))
+                        .truncate()
+                        .child(self.hostname.clone()),
+                )
+            });
         let filter = if self.page == Page::Processes {
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .w(px(300.))
-                .h(px(32.))
+                .w(px(232.))
+                .h(px(26.))
                 .px(px(10.))
                 .mr(px(12.))
                 .bg(hsla(SURFACE))
@@ -688,16 +714,6 @@ impl Kounter {
                             .aria_label("Filter processes"),
                     ),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(hsla(MUTED))
-                        .px(px(5.))
-                        .border_1()
-                        .border_color(hsla(KBD_LINE))
-                        .rounded(px(4.))
-                        .child("/"),
-                )
         } else {
             div().mr(px(12.)).child(
                 div()
@@ -705,8 +721,8 @@ impl Kounter {
                     .debug_selector(|| "find process".to_owned())
                     .role(gpui::Role::Button)
                     .aria_label("Find a process")
-                    .h(px(30.))
-                    .w(px(238.))
+                    .h(px(26.))
+                    .w(px(232.))
                     .flex()
                     .items_center()
                     .gap(px(9.))
@@ -727,19 +743,19 @@ impl Kounter {
                         this.filter.update(cx, |f, cx| f.focus(window, cx));
                     }))
                     .child(Icon::new(IconName::Search).with_size(px(14.)))
-                    .child(div().flex_1().child("Find a process"))
-                    .child(kit::mono().child("/")),
+                    .child(div().flex_1().child("Find a process")),
             )
         };
         TitleBar::new()
-            .h(px(46.))
+            // GPUI Kit uses 34px buttons. The bottom border takes one pixel.
+            .h(px(35.))
             .pl(px(18.))
             .child(brand)
             .child(filter)
     }
 
     fn navigation(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let compact = window.viewport_size().width < px(1100.);
+        let small = window.viewport_size().width < px(700.);
         let tab = |page: Page, cx: &mut Context<Self>| {
             let active = page == self.page;
             div()
@@ -751,31 +767,31 @@ impl Kounter {
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(7.))
                 .h_full()
-                .px(px(if compact { 10. } else { 15. }))
+                .px(px(if small { 8. } else { 16. }))
                 .border_b_2()
                 .border_color(if active {
                     hsla(accent())
                 } else {
                     gpui::transparent_black()
                 })
-                .text_size(px(13.))
+                .text_size(px(14.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(hsla(if active { link() } else { TEXT_2 }))
                 .cursor_pointer()
                 .hover(|s| s.bg(hsla(SURFACE_2)).text_color(hsla(TEXT)))
                 .on_click(cx.listener(move |this, _, window, cx| this.go(page, window, cx)))
-                .child(Icon::new(page.icon()).with_size(px(16.)))
-                .when(!compact || page != Page::Settings, |d| {
-                    d.child(page.label())
-                })
-                .when(compact && page == Page::Settings, |d| {
-                    d.tooltip(|w, cx| Tooltip::new("Settings").build(w, cx))
+                .when(page != Page::Settings, |d| d.child(page.label()))
+                .when(page == Page::Settings, |d| {
+                    d.child(Icon::new(page.icon()).with_size(px(17.)))
+                        .tooltip(|w, cx| Tooltip::new("Settings").build(w, cx))
                 })
         };
+        let view = cx.entity();
+        let hardware = Page::ALL[2..].contains(&self.page);
+        let active = self.page;
         div()
-            .h(px(44.))
+            .h(px(46.))
             .px(px(8.))
             .flex_none()
             .flex()
@@ -783,105 +799,82 @@ impl Kounter {
             .bg(hsla(SURFACE))
             .border_b_1()
             .border_color(hsla(LINE))
-            .children(Page::ALL.map(|page| tab(page, cx)))
+            .child(tab(Page::Overview, cx))
+            .child(tab(Page::Processes, cx))
+            .child(
+                div()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .border_b_2()
+                    .border_color(if hardware {
+                        hsla(accent())
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .debug_selector(|| "hardware menu".into())
+                    .child(
+                        Button::new("hardware")
+                            .ghost()
+                            .label("Hardware")
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |mut menu, window, _| {
+                                for &page in &Page::ALL[2..] {
+                                    menu = menu.item(
+                                        PopupMenuItem::new(page.label())
+                                            .icon(Icon::new(page.icon()))
+                                            .checked(active == page)
+                                            .on_click(
+                                                window
+                                                    .listener_for(&view, move |this, _, w, cx| {
+                                                        this.go(page, w, cx)
+                                                    }),
+                                            ),
+                                    );
+                                }
+                                menu
+                            }),
+                    ),
+            )
             .child(div().flex_1())
+            .when(self.page == Page::Overview, |d| {
+                d.child(self.timeline_controls(small, cx))
+            })
+            .when(
+                self.page == Page::Processes
+                    && (self.selected_process(cx).is_none()
+                        || window.viewport_size().width >= px(processes::INLINE_INSPECTOR)),
+                |d| d.child(self.process_controls(small, cx)),
+            )
             .child(tab(Page::Settings, cx))
     }
 
-    fn status_bar(&self) -> Div {
-        let (color, text) = match (&self.data.status, &self.data.summary) {
-            (Status::Running, Some(s)) => (OK, format!("Live   ·   {}", format::tick(s.tick_ms))),
-            (Status::Unavailable(why), _) => (
-                DANGER_TEXT,
-                format!("Collector {why}   ·   systemctl --user start kounter-collector"),
-            ),
-            _ => (MUTED, "Connecting…".to_owned()),
-        };
-        div()
-            .flex_none()
-            .h(px(32.))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(20.))
-            .bg(hsla(SURFACE))
-            .border_t_1()
-            .border_color(hsla(LINE))
-            .text_size(px(12.))
-            .text_color(hsla(MUTED))
-            .child(div().size(px(7.)).rounded_full().bg(hsla(color)))
-            .child(div().text_color(hsla(TEXT_2)).truncate().child(text))
-            .when_some(
-                self.data
-                    .summary
-                    .as_ref()
-                    .filter(|_| self.data.status == Status::Running),
-                |d, s| {
-                    let mut stats = vec![];
-                    if let Some(p) = s.processes {
-                        stats.push(format!("{p} processes"));
-                    }
-                    if let Some(t) = s.threads {
-                        stats.push(format!("{} threads", format::grouped(t.into())));
-                    }
-                    if let Some(u) = s.uptime {
-                        stats.push(format!("Up {}", kit::uptime(u)));
-                    }
-                    d.child(div().ml(px(12.)).child(stats.join("    ·    ")))
-                        .child(div().flex_1())
-                        .child(format!(
-                            "Collector   {:.1}% CPU    {}",
-                            s.collector_cpu,
-                            format::bytes(s.collector_rss)
-                        ))
-                },
-            )
-    }
-
-    /// The control that picks how far back the graphs reach.
     fn range_picker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let options = Range::ALL.map(|r| {
-            let active = r == self.range;
-            div()
-                .id(r.label())
-                .role(gpui::Role::RadioButton)
-                .aria_label(r.label())
-                .aria_toggled(active.into())
-                .debug_selector(|| format!("range {}", r.label()))
-                .px(px(10.))
-                .py(px(5.))
-                .rounded(px(6.))
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .map(|d| {
-                    if active {
-                        d.bg(alpha(accent(), 0.16)).text_color(hsla(link()))
-                    } else {
-                        d.text_color(hsla(MUTED))
-                            .hover(|s| s.text_color(hsla(TEXT)))
+        let view = cx.entity();
+        let range = self.range;
+        div().debug_selector(|| "time range".into()).child(
+            Button::new("range")
+                .ghost()
+                .label(range.label())
+                .dropdown_caret(true)
+                .accessibility_label("Time range")
+                .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, window, _| {
+                    for r in Range::ALL {
+                        menu =
+                            menu.item(PopupMenuItem::new(r.label()).checked(range == r).on_click(
+                                window.listener_for(&view, move |this, _, _, cx| {
+                                    if this.range != r {
+                                        this.range = r;
+                                        this.history.cursor = None;
+                                        this.history.pinned = None;
+                                        cx.notify();
+                                    }
+                                }),
+                            ));
                     }
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.range == r {
-                        return;
-                    }
-                    this.range = r;
-                    this.history.cursor = None;
-                    this.history.pinned = None;
-                    cx.notify();
-                }))
-                .child(r.label())
-        });
-        div()
-            .flex()
-            .flex_none()
-            .p(px(2.))
-            .bg(hsla(BG))
-            .border_1()
-            .border_color(hsla(LINE))
-            .rounded(CONTROL_RADIUS)
-            .children(options)
+                    menu
+                }),
+        )
     }
 
     /// How many samples the chosen range holds.
@@ -892,28 +885,44 @@ impl Kounter {
 
 impl Render for Kounter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let page: AnyElement = match self.page {
-            Page::Overview => self.overview(window, cx).into_any_element(),
-            Page::Processes => self.processes_page(window, cx).into_any_element(),
-            Page::Cpu => self.cpu_page(cx).into_any_element(),
-            Page::Memory => self.memory_page(cx).into_any_element(),
-            Page::Gpu => self.gpu_page(cx).into_any_element(),
-            Page::Disks => self.disks_page(cx).into_any_element(),
-            Page::Network => self.network_page(cx).into_any_element(),
-            Page::Sensors => self.sensors_page(cx).into_any_element(),
-            Page::Settings => self.settings_page(cx).into_any_element(),
-        };
-        // Keep the navigation and the ranking fixed as hardware details scroll.
-        let content = if matches!(self.page, Page::Processes | Page::Overview) {
-            div().flex_1().min_w_0().child(page)
+        if window.viewport_size().width >= px(SIDE_BY_SIDE) {
+            self.ranking_open = false;
+        } else if self.inspected.is_some() {
+            self.ranking_open = true;
+        }
+        let has_ranking = matches!(
+            self.page,
+            Page::Overview | Page::Cpu | Page::Memory | Page::Gpu | Page::Disks
+        );
+        let narrow = has_ranking && window.viewport_size().width < px(SIDE_BY_SIDE);
+        let content = div().flex().flex_1().min_w_0().min_h_0();
+        let content = if narrow && self.ranking_open {
+            content.child(self.ranking(window, cx))
         } else {
-            div().flex_1().min_w_0().child(
-                div()
-                    .id(("page", self.page as usize))
-                    .size_full()
-                    .overflow_y_scroll()
-                    .child(page),
-            )
+            let page: AnyElement = match self.page {
+                Page::Overview => self.overview(window, cx).into_any_element(),
+                Page::Processes => self.processes_page(window, cx).into_any_element(),
+                Page::Cpu => self.cpu_page(window, cx).into_any_element(),
+                Page::Memory => self.memory_page(cx).into_any_element(),
+                Page::Gpu => self.gpu_page(cx).into_any_element(),
+                Page::Disks => self.disks_page(cx).into_any_element(),
+                Page::Network => self.network_page(window, cx).into_any_element(),
+                Page::Sensors => self.sensors_page(window, cx).into_any_element(),
+                Page::Settings => self.settings_page(cx).into_any_element(),
+            };
+            let main = div()
+                .id(("page", self.page as usize))
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .when(
+                    !matches!(self.page, Page::Overview | Page::Processes),
+                    |d| d.overflow_y_scroll(),
+                )
+                .child(page);
+            content.child(main).when(has_ranking && !narrow, |d| {
+                d.child(self.ranking(window, cx))
+            })
         };
         div()
             .size_full()
@@ -943,16 +952,23 @@ impl Render for Kounter {
                     cx.stop_propagation();
                 }
             }))
-            .child(self.title_bar(cx))
+            .child(self.title_bar(window, cx))
             .child(self.navigation(window, cx))
-            .child(div().flex().flex_1().min_h_0().child(content).when(
-                matches!(
-                    self.page,
-                    Page::Overview | Page::Cpu | Page::Memory | Page::Gpu | Page::Disks
-                ),
-                |d| d.child(self.ranking(window, cx)),
-            ))
-            .child(self.status_bar())
+            .child(content)
+            .when(narrow, |d| d.child(self.ranking_toggle(cx)))
+            .when(self.data.status != Status::Running, |d| {
+                let message = match &self.data.status {
+                    Status::Unavailable(why) => format!("Collector {why}"),
+                    _ => "Connecting…".into(),
+                };
+                d.child(
+                    kit::label(message)
+                        .px(px(18.))
+                        .py(px(6.))
+                        .truncate()
+                        .bg(hsla(SURFACE)),
+                )
+            })
     }
 }
 
