@@ -416,3 +416,26 @@ Processes took 0.59 ms longer at the median. Its individual runs ranged from
 10.38 to 10.73 ms on 0.5.0 and from 10.36 to 13.71 ms on 0.6.0. This comparison
 measures UI thread wall time. It excludes startup, GPU presentation, image
 encoding and the live collector. No live Plasma CPU measurement was taken.
+
+## Measuring a live window off the desktop
+
+Build with `cargo build --release --locked` and run `tools/measure.py`. It starts a
+fresh collector and real window for each trial, using temporary configuration
+and state, a private bus without activation, and a 1280×960 Xvfb display. It
+uses Ctrl+2 and Ctrl+3 on that display and checks the requests for the full
+process list and per-thread history before measuring Processes and CPU. Leave
+the window at its opening size. Xvfb lacks DRI3 on this machine, so these CPU
+numbers include software rendering and don't predict GPU-backed Plasma costs.
+
+By default, take three 30 s runs per view at 1 Hz and report the median of
+each column. Use `--bin target/before target/release` for alternating builds
+(each directory needs both binaries), `--pages overview processes` for a subset,
+and `--tick 250` to exercise the fastest rate. First data is timed from launching
+the app to its first Overview update with the collector already serving.
+After three seconds of warm-up, sample the app and collector trees, excluding
+the X server, bus and measurement script. CPU is summed process CPU time as
+a percentage of one core. RSS is summed every 250 ms, with the maximum and
+the median of the second half reported as peak and steady. Short-lived
+children or memory spikes between samples can be missed. The kernel here
+doesn't expose wakeup counts. Voluntary context switches per second, summed
+over threads, are a proxy and include waits unrelated to timers.
