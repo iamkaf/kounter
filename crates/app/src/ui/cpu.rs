@@ -28,14 +28,14 @@ impl Kounter {
                 tile(
                     "Load",
                     s.map_or(DASH.to_owned(), |s| format!("{:.0}%", s.cpu)),
-                    s.map(|s| format!("of {} threads", s.cpu_threads))
+                    s.map(|s| format!("{} threads", s.cpu_threads))
                         .unwrap_or_default(),
                 ),
                 tile(
                     "Clock",
                     freq.map_or(DASH.to_owned(), format::ghz),
                     s.and_then(|s| s.freq_max_mhz)
-                        .map(|f| format!("fastest thread {}", format::ghz(f)))
+                        .map(|f| format!("Peak {}", format::ghz(f)))
                         .unwrap_or_default(),
                 ),
                 tile(
@@ -45,14 +45,13 @@ impl Kounter {
                     "",
                 ),
                 tile(
-                    "Load average",
-                    load.map_or(DASH.to_owned(), |[a, b, c]| {
-                        format!("{a:.2}  {b:.2}  {c:.2}")
-                    }),
-                    "1, 5 and 15 minutes",
+                    "Load average · 1 min",
+                    load.map_or(DASH.to_owned(), |[a, _, _]| format!("{a:.2}")),
+                    load.map(|[_, b, c]| format!("5m {b:.2} · 15m {c:.2}"))
+                        .unwrap_or_default(),
                 ),
                 tile(
-                    "Up for",
+                    "Uptime",
                     s.and_then(|s| s.uptime)
                         .map_or(DASH.to_owned(), kit::uptime),
                     s.and_then(|s| s.processes)
@@ -67,7 +66,7 @@ impl Kounter {
                     .flex_col()
                     .gap(px(16.))
                     .child(card_head(
-                        card_title("Load", "All threads together"),
+                        card_title("CPU usage", ""),
                         legend(
                             accent(),
                             "Now",
@@ -93,8 +92,7 @@ impl Kounter {
         let columns = match n {
             0..=8 => 4,
             9..=24 => 6,
-            25..=64 => 8,
-            _ => 12,
+            _ => 8,
         };
         let cells: Vec<Div> = d
             .threads
@@ -109,10 +107,8 @@ impl Kounter {
                     .px(px(10.))
                     .pt(px(8.))
                     .pb(px(6.))
-                    .bg(hsla(BG))
-                    .border_1()
-                    .border_color(hsla(INSET_LINE))
-                    .rounded(CONTROL_RADIUS)
+                    .bg(alpha(BG, 0.58))
+                    .rounded(px(4.))
                     .flex()
                     .flex_col()
                     .gap(px(4.))
@@ -121,7 +117,7 @@ impl Kounter {
                             .flex()
                             .justify_between()
                             .text_size(px(11.))
-                            .child(div().text_color(hsla(MUTED)).child(format!("Thread {i}")))
+                            .child(div().text_color(hsla(MUTED)).child(format!("CPU {i}")))
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
@@ -155,10 +151,7 @@ impl Kounter {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(card_title(
-                "Threads",
-                "Each hardware thread over the last minute",
-            ))
+            .child(card_title("Threads", "Last 60 seconds"))
             .child(div().flex().flex_col().gap(px(8.)).children(rows))
             .when(n == 0, |d| d.child(label("Waiting for the collector…")))
     }
@@ -185,7 +178,7 @@ impl Kounter {
         kit::page()
             .child(page_head(
                 "GPU",
-                format!("{} · read through {}", format::gpu_model(&g.name), g.source),
+                format!("{} · {}", format::gpu_model(&g.name), g.source),
                 Some(self.range_picker(cx).into_any_element()),
             ))
             .child(tiles([

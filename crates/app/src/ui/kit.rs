@@ -52,7 +52,7 @@ pub fn card_title(title: impl Into<SharedString>, subtitle: impl Into<SharedStri
         .font_features(words())
         .child(
             div()
-                .text_size(px(15.))
+                .text_size(px(16.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title.into()),
         )
@@ -80,7 +80,7 @@ pub fn page_head(
 ) -> Div {
     div()
         .flex()
-        .items_end()
+        .items_center()
         .justify_between()
         .gap(px(16.))
         .child(
@@ -92,7 +92,8 @@ pub fn page_head(
                 .font_features(words())
                 .child(
                     div()
-                        .text_size(px(22.))
+                        .text_size(px(25.))
+                        .line_height(px(31.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title),
                 )
@@ -119,7 +120,7 @@ pub fn tile(
     note: impl Into<SharedString>,
 ) -> Div {
     let note = note.into();
-    card()
+    div()
         .flex_1()
         .flex_basis(px(0.))
         .min_w_0()
@@ -142,7 +143,12 @@ pub fn tile(
 
 /// A row of tiles that share the width.
 pub fn tiles(tiles: impl IntoIterator<Item = Div>) -> Div {
-    div().flex().gap(px(12.)).children(tiles)
+    card().flex().py(px(4.)).children(
+        tiles
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| t.when(i > 0, |d| d.border_l_1().border_color(hsla(LINE)))),
+    )
 }
 
 /// A thin horizontal bar, `frac` (0 to 1) of it filled.
@@ -259,7 +265,7 @@ pub fn chart(lines: Vec<Line>, slots: usize, scale: Scale, height: f32) -> Div {
     };
     let axis = div()
         .relative()
-        .w(px(72.))
+        .w(px(if scale == Scale::Percent { 46. } else { 72. }))
         .flex_none()
         .h_full()
         .text_size(px(11.))
@@ -291,7 +297,7 @@ pub fn chart(lines: Vec<Line>, slots: usize, scale: Scale, height: f32) -> Div {
         let g = Graph::new(hsla(line.color))
             .max(max)
             .line_width(if line.fill { 2.0 } else { 1.5 })
-            .fill(if line.fill { 0.10 } else { 0.0 });
+            .fill(if line.fill { 0.22 } else { 0.0 });
         plot = plot.child(
             div()
                 .absolute()
@@ -325,7 +331,7 @@ pub fn trend(color: u32, values: Vec<f32>, slots: usize, span: f32, height: f32)
 
 /// A small graph without an axis, for a row or a tile.
 pub fn spark(color: u32, values: Vec<f32>, slots: usize, scale: Scale, height: f32) -> Div {
-    let g = Graph::new(hsla(color)).fill(0.10);
+    let g = Graph::new(hsla(color)).fill(0.18);
     let g = match scale {
         Scale::Percent => g,
         Scale::Rate(floor) => g.auto_scale(floor),
@@ -335,8 +341,12 @@ pub fn spark(color: u32, values: Vec<f32>, slots: usize, scale: Scale, height: f
 
 /// Two lines on one auto scale, without an axis: `a` shaded, `b` thinner over it.
 pub fn duo(a: (u32, Vec<f32>), b: (u32, Vec<f32>), slots: usize, floor: f32, height: f32) -> Div {
-    let tail = |v: &[f32]| v[v.len().saturating_sub(slots)..].to_vec();
-    let max = graph::nice_max(tail(&a.1).into_iter().chain(tail(&b.1)), floor);
+    let max = graph::nice_max(
+        [&a.1, &b.1]
+            .into_iter()
+            .flat_map(|v| v.iter().rev().take(slots).copied()),
+        floor,
+    );
     div()
         .relative()
         .h(px(height))
@@ -353,7 +363,7 @@ pub fn duo(a: (u32, Vec<f32>), b: (u32, Vec<f32>), slots: usize, floor: f32, hei
             div()
                 .absolute()
                 .inset_0()
-                .child(Graph::new(hsla(a.0)).max(max).fill(0.10).render(a.1, slots)),
+                .child(Graph::new(hsla(a.0)).max(max).fill(0.18).render(a.1, slots)),
         )
 }
 

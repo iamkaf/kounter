@@ -8,7 +8,6 @@ next to nothing while it runs. Changes that keep it that way are welcome.
 - Bug fixes, especially wrong readings: include what Kounter showed and what the system
   says (`/proc`, `nvidia-smi`, another monitor).
 - AMD and Intel GPU support behind the collector's `Gpu` trait (`crates/collector/src/gpu.rs`).
-- The dedicated CPU, Memory, GPU, Disks, Network and Sensors pages the sidebar lists.
 - Packaging for other distributions.
 
 ## What doesn't
@@ -39,7 +38,11 @@ cargo run --release -p kounter
 [AGENTS.md](AGENTS.md) lists the rest of the tools: `--dump` and `--measure` on the
 collector, off-screen screenshots of the app, the panel widget preview, `qmllint`, and how
 to try the widget inside Plasma without adding it to your panel. The design tokens are in
-`crates/app/src/theme.rs`.
+`crates/app/src/theme.rs`. The app uses official GPUI 0.3.0. Component, Base and Assets
+share a pinned [GPUI Kit revision](https://github.com/longbridge/gpui-kit/commit/5e6fdb4bd721185b574735f66b1cba4386707f07)
+because the published Kit 0.13.0 predates the [runtime migration](https://github.com/longbridge/gpui-kit/pull/4576).
+Kit still names the default feature `gpui-pre` and uses `gpui-pre-macros` at build time.
+Check `cargo tree -p kounter` for a single GPUI runtime when updating.
 
 ## Checks
 

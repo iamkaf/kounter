@@ -50,7 +50,9 @@ Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
 
 ## Features
 
-- **The app:** a page for each part of the machine, each with its busiest processes.
+- **Overview** compares CPU and GPU load, memory, disk and network activity over the
+  same minute, five minutes or hour. Click a graph to open its page.
+- **Hardware pages** show more detail for each part of the machine.
   - **CPU:** load, clock, temperature, load average, uptime, and a graph per thread.
   - **Memory:** what's used, cached and free, and swap.
   - **GPU:** load, video memory, temperature, power and clock.
@@ -60,7 +62,8 @@ Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
   - **Sensors:** every temperature, fan, power and voltage reading the kernel offers, with
     its recent history.
 - **A Processes screen:** tree, flat and per-app views, filters, a details pane, and
-  suspend, priority and end-process actions.
+  suspend, priority and end-process actions. Select a row to open its details. Close the
+  pane with the × button or Escape to give the table the full width again.
 - **Panel widgets you can read from across the room:** one per metric, all solid bars, in
   the color you choose. Click one for a minute of history and the busiest processes.
 - **Tray icons:** for desktops without Plasma's panel.
@@ -154,8 +157,7 @@ Settings are in `~/.config/kounter/`. The fastest your network has gone is in
 The collector samples on a timer and keeps an hour of history. It reads processes only while
 something is showing them. The app stops asking while it's minimized.
 
-Not there yet: AMD and Intel GPUs, the dedicated CPU, memory, GPU, disk, network and sensor
-pages the sidebar lists, and anything that needs root.
+GPU readings currently require an NVIDIA GPU. Kounter runs without root.
 
 ## Contributing
 

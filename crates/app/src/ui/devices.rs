@@ -24,7 +24,7 @@ impl Kounter {
         let (read, write) = (s.and_then(|s| s.disk_read), s.and_then(|s| s.disk_write));
         let subtitle = match d.disks.len() {
             0 => String::new(),
-            1 => "One disk".to_owned(),
+            1 => "1 disk".to_owned(),
             n => format!("{n} disks"),
         };
         let disks: Vec<(usize, Div)> = d
@@ -111,7 +111,7 @@ impl Kounter {
                     .flex_col()
                     .gap(px(16.))
                     .child(card_head(
-                        card_title("Throughput", "All disks together"),
+                        card_title("Disk throughput", "All drives"),
                         div()
                             .flex()
                             .gap(px(16.))
@@ -235,7 +235,7 @@ impl Kounter {
             .and_then(|s| s.net_peak)
             .map(|(down, up)| {
                 format!(
-                    "Fastest seen here: {} down, {} up",
+                    "Peak download {}  ·  Peak upload {}",
                     format::rate(down),
                     format::rate(up)
                 )
@@ -263,7 +263,7 @@ impl Kounter {
                     .flex_col()
                     .gap(px(16.))
                     .child(card_head(
-                        card_title("Traffic", "Physical interfaces together"),
+                        card_title("Network traffic", "Physical interfaces"),
                         div()
                             .flex()
                             .gap(px(16.))
@@ -591,7 +591,7 @@ fn other_interfaces(list: &[&InterfaceInfo]) -> impl IntoElement {
                 .pl(px(16.))
                 .font_features(kit::words()),
             1 => d.w(px(170.)).flex_none(),
-            _ => d.w(px(110.)).flex_none(),
+            _ => d.w(px(110.)).flex_none().text_right(),
         }
     };
     let row = |cells: [String; 6], head: bool| {
@@ -617,8 +617,7 @@ fn other_interfaces(list: &[&InterfaceInfo]) -> impl IntoElement {
         .flex_col()
         .child(div().px(px(16.)).pt(px(14.)).pb(px(10.)).child(card_title(
             "Other interfaces",
-            "Disconnected ones, and bridges, tunnels and VPNs, whose traffic also \
-                     crosses a physical interface",
+            "Disconnected and virtual interfaces",
         )))
         .child(row(header.map(str::to_owned), true))
         .children(list.iter().map(|i| {

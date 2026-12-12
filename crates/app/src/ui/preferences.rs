@@ -23,7 +23,7 @@ impl Kounter {
             .max_w(px(760.))
             .child(kit::page_head(
                 "Settings",
-                "Kept in ~/.config/kounter/",
+                "Changes are saved automatically",
                 None,
             ))
             .child(self.rate_card(cx))
@@ -43,18 +43,15 @@ impl Kounter {
         });
         let note = match summary {
             Some(s) => format!(
-                "The collector uses {:.1}% CPU now. Faster rates cost more; the history keeps \
-                 one hour at any rate.",
+                "Collector CPU usage is {:.1}%. Faster updates use more CPU. History covers \
+                 one hour.",
                 s.collector_cpu
             ),
             None => "The collector isn't running, so the rate can't be changed.".to_owned(),
         };
-        section(
-            "Update rate",
-            "How often the collector samples. The app, panel widgets and tray follow it.",
-        )
-        .child(div().flex().flex_wrap().gap(px(8.)).children(chips))
-        .child(label(note))
+        section("Update rate", "Applies to the app, panel widgets and tray.")
+            .child(div().flex().flex_wrap().gap(px(8.)).children(chips))
+            .child(label(note))
     }
 
     fn accent_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -73,7 +70,7 @@ impl Kounter {
         };
         let note = match (self.settings.accent, self.system_accent) {
             (_, Some(hex)) => {
-                format!("Plasma's accent is #{hex:06X}; it is followed as it changes.")
+                format!("Plasma currently uses #{hex:06X}.")
             }
             (Accent::System, None) => {
                 "No accent found in ~/.config/kdeglobals; using Kounter blue.".to_owned()
@@ -82,7 +79,7 @@ impl Kounter {
         };
         section(
             "Accent",
-            "Colors the CPU graphs, the heat grid and focus rings.",
+            "Used for selections, CPU graphs and keyboard focus.",
         )
         .child(
             div()
@@ -183,6 +180,7 @@ fn about_card() -> impl IntoElement {
     };
     section("About", "Kounter, a system monitor for KDE Plasma.")
         .child(row("Version", mono().child(env!("CARGO_PKG_VERSION"))))
+        .child(row("Configuration", mono().child("~/.config/kounter/")))
         .child(row(
             "Panel widget",
             div()

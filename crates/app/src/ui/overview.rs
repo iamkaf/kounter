@@ -1,32 +1,166 @@
-//! The Overview: a card per metric, the CPU and GPU in more detail, and the busiest processes.
+//! Overview puts the CPU and GPU histories on the same scale and time range.
 
-use super::kit::{self, DASH, Line, Scale, card, card_head, card_title, label};
+use super::kit::{self, DASH, Line, Scale, card, label};
 use super::{Column, Kounter, Page};
-use crate::client::{self, Summary};
+use crate::client::{Gpu, Series, Summary};
 use crate::format;
-use crate::graph;
 use crate::theme::*;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, div, px,
+    Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled, div, px,
 };
-use gpui_component::{Icon, Sizable as _};
-
-/// A summary card: what it is, a large value with its unit, a side note, and a sparkline.
-struct Stat {
-    page: Page,
-    color: u32,
-    value: String,
-    unit: String,
-    note: String,
-    graph: Option<(Vec<f32>, Scale)>,
-    empty: &'static str,
-}
+use gpui_component::{Icon, IconName, Sizable as _};
 
 impl Kounter {
-    fn stat(&self, stat: Stat, slots: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let page = stat.page;
+    pub(super) fn overview(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let d = &self.data;
+        let s = d.summary.as_ref();
+        let slots = self.range_slots();
+        let mut subtitle = Vec::new();
+        if let Some(seconds) = s.and_then(|s| s.uptime) {
+            subtitle.push(format!("Up for {}", kit::uptime(seconds)));
+        }
+        if let Some(count) = s.and_then(|s| s.processes) {
+            subtitle.push(format!("{count} processes"));
+        }
+        if let Some(count) = s.and_then(|s| s.threads) {
+            subtitle.push(format!("{} threads", format::grouped(count.into())));
+        }
+
+        let cpu = self
+            .panel(Page::Cpu, cx)
+            .flex_grow(1.25)
+            .child(metric_head(
+                Page::Cpu,
+                accent(),
+                s.map(|s| s.cpu),
+                s.map(cpu_subtitle).unwrap_or_default(),
+            ))
+            .child(kit::chart(
+                vec![Line::main(accent(), d.cpu.last(slots))],
+                slots,
+                Scale::Percent,
+                118.,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(label("Load by thread (%)"))
+                    .child(heat_grid(&d.threads)),
+            );
+        let processors =
+            div()
+                .flex()
+                .gap(GAP)
+                .child(cpu)
+                .when_some(s.and_then(|s| s.gpu.as_ref()), |row, g| {
+                    let mut model = format::gpu_model(&g.name);
+                    if let Some(t) = g.temp {
+                        model.push_str(&format!(" · {t:.0} °C"));
+                    }
+                    if !g.source.is_empty() {
+                        model.push_str(&format!(" · {}", g.source));
+                    }
+                    row.child(
+                        self.panel(Page::Gpu, cx)
+                            .child(metric_head(Page::Gpu, ACCENT_GPU, Some(g.load), model))
+                            .child(kit::chart(
+                                vec![Line::main(ACCENT_GPU, d.gpu.last(slots))],
+                                slots,
+                                Scale::Percent,
+                                118.,
+                            ))
+                            .child(gpu_readings(g)),
+                    )
+                });
+
+        let memory = self
+            .panel(Page::Memory, cx)
+            .child(summary_head(
+                Page::Memory,
+                ACCENT_MEMORY,
+                s.map(|s| format!("{} GiB", format::gib(s.mem_used))),
+            ))
+            .child(kit::spark(
+                ACCENT_MEMORY,
+                d.mem.last(slots),
+                slots,
+                Scale::Percent,
+                38.,
+            ))
+            .child(
+                label(
+                    s.map(|s| {
+                        let total = format::bytes(s.mem_total);
+                        if s.swap_total > 0 {
+                            format!("{total} total  ·  {} swap used", format::bytes(s.swap_used))
+                        } else {
+                            format!("{total} total")
+                        }
+                    })
+                    .unwrap_or_default(),
+                )
+                .truncate(),
+            );
+        let mut transfer =
+            |page,
+             color,
+             floor,
+             (first, rate, history): (&str, Option<f64>, &Series),
+             (other, rate2, history2): (&str, Option<f64>, &Series)| {
+                self.panel(page, cx)
+                    .child(summary_head(page, color, rate.map(format::rate)))
+                    .child(kit::duo(
+                        (color, history.last(slots)),
+                        (second(color), history2.last(slots)),
+                        slots,
+                        floor,
+                        38.,
+                    ))
+                    .child(
+                        label(format!(
+                            "{first}  ·  {} {other}",
+                            rate2.map_or(DASH.to_owned(), format::rate)
+                        ))
+                        .truncate(),
+                    )
+            };
+        let disk = transfer(
+            Page::Disks,
+            ACCENT_DISK,
+            100_000.,
+            ("Read", s.and_then(|s| s.disk_read), &d.disk_read),
+            ("write", s.and_then(|s| s.disk_write), &d.disk_write),
+        );
+        let network = transfer(
+            Page::Network,
+            ACCENT_NETWORK,
+            16_000.,
+            ("Download", s.and_then(|s| s.net_down), &d.net_down),
+            ("upload", s.and_then(|s| s.net_up), &d.net_up),
+        );
+        kit::page()
+            .child(kit::page_head(
+                "Overview",
+                subtitle.join("  ·  "),
+                Some(self.range_picker(cx).into_any_element()),
+            ))
+            .child(processors)
+            .child(
+                div()
+                    .flex()
+                    .gap(GAP)
+                    .child(memory)
+                    .child(disk)
+                    .child(network),
+            )
+            .child(self.top_processes("Top processes", Column::Cpu, cx))
+    }
+
+    fn panel(&self, page: Page, cx: &mut Context<Self>) -> Stateful<Div> {
         card()
             .id(SharedString::from(format!("stat {}", page.label())))
             .role(gpui::Role::Button)
@@ -37,175 +171,129 @@ impl Kounter {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .pt(px(14.))
-            .px(px(16.))
-            .pb(px(12.))
-            .cursor_pointer()
-            .hover(|s| s.border_color(hsla(KBD_LINE)))
-            .on_click(cx.listener(move |this, _, window, cx| this.go(page, window, cx)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        Icon::new(page.icon())
-                            .with_size(px(14.))
-                            .text_color(hsla(stat.color)),
-                    )
-                    .child(label(page.label()).flex_1())
-                    .child(label(stat.note).truncate()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(28.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(px(36.))
-                            .child(stat.value),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(hsla(MUTED))
-                            .child(stat.unit),
-                    ),
-            )
-            .child(
-                div()
-                    .h(px(34.))
-                    .flex()
-                    .items_center()
-                    .map(|d| match stat.graph {
-                        Some((values, scale)) => {
-                            d.child(kit::spark(stat.color, values, slots, scale, 34.))
-                        }
-                        None => d.child(label(stat.empty)),
-                    }),
-            )
-    }
-
-    pub(super) fn overview(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let d = &self.data;
-        let s = d.summary.as_ref();
-        let spark = d.samples(60);
-        let cpu = Stat {
-            page: Page::Cpu,
-            color: accent(),
-            value: s.map_or(DASH.to_owned(), |s| format!("{:.0}", s.cpu)),
-            unit: "%".to_owned(),
-            note: s
-                .and_then(|s| s.freq_max_mhz)
-                .map(format::ghz)
-                .unwrap_or_default(),
-            graph: Some((d.cpu.last(spark), Scale::Percent)),
-            empty: "",
-        };
-        let memory = Stat {
-            page: Page::Memory,
-            color: ACCENT_MEMORY,
-            value: s.map_or(DASH.to_owned(), |s| {
-                format!("{:.1}", s.mem_used as f64 / (1u64 << 30) as f64)
-            }),
-            unit: s
-                .map(|s| format!("of {}", format::bytes(s.mem_total)))
-                .unwrap_or_default(),
-            note: s
-                .filter(|s| s.swap_total > 0)
-                .map(|s| format!("swap {}", format::bytes(s.swap_used)))
-                .unwrap_or_default(),
-            graph: Some((d.mem.last(spark), Scale::Percent)),
-            empty: "",
-        };
-        let g = s.and_then(|s| s.gpu.as_ref());
-        let gpu = Stat {
-            page: Page::Gpu,
-            color: ACCENT_GPU,
-            value: g.map_or(DASH.to_owned(), |g| format!("{:.0}", g.load)),
-            unit: if g.is_some() {
-                "%".to_owned()
+            .gap(px(if matches!(page, Page::Cpu | Page::Gpu) {
+                18.
             } else {
-                String::new()
-            },
-            note: g
-                .and_then(|g| g.temp)
-                .map(|t| format!("{t:.0} °C"))
-                .unwrap_or_default(),
-            graph: g.map(|_| (d.gpu.last(spark), Scale::Percent)),
-            empty: if s.is_some() {
-                "No GPU the collector can read"
-            } else {
-                ""
-            },
-        };
-        let (down, down_unit) = s
-            .and_then(|s| s.net_down)
-            .map_or((DASH.to_owned(), ""), format::rate_parts);
-        let network = Stat {
-            page: Page::Network,
-            color: ACCENT_NETWORK,
-            value: down,
-            unit: if down_unit.is_empty() {
-                String::new()
-            } else {
-                format!("{down_unit} down")
-            },
-            note: s
-                .and_then(|s| s.net_up)
-                .map(|up| format!("{} up", format::rate(up)))
-                .unwrap_or_default(),
-            graph: Some((d.net_down.last(spark), Scale::Rate(16_000.0))),
-            empty: "",
-        };
-        let stats = [cpu, memory, gpu, network].map(|stat| self.stat(stat, spark, cx));
-        kit::page()
-            .child(div().flex().gap(GAP).children(stats))
-            .child(
-                div()
-                    .flex()
-                    .gap(GAP)
-                    .child(self.cpu_card(cx))
-                    .child(gpu_card(s.and_then(|s| s.gpu.as_ref()), s)),
-            )
-            .child(self.top_processes("Top processes", Column::Cpu, cx))
-    }
-
-    fn cpu_card(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let s = self.data.summary.as_ref();
-        let slots = self.range_slots();
-        card()
-            .flex_grow(2.)
-            .flex_shrink(1.)
-            .flex_basis(px(0.))
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
+                10.
+            }))
             .p(px(16.))
-            .child(card_head(
-                card_title("CPU", s.map(cpu_subtitle).unwrap_or_default()),
-                self.range_picker(cx),
-            ))
-            .child(kit::chart(
-                vec![Line::main(accent(), self.data.cpu.last(slots))],
-                slots,
-                Scale::Percent,
-                128.,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(label("Each thread, now"))
-                    .child(heat_grid(&self.data.threads)),
-            )
+            .cursor_pointer()
+            .hover(|s| s.border_color(hsla(MUTED)))
+            .on_click(cx.listener(move |this, _, window, cx| this.go(page, window, cx)))
     }
+}
+
+fn metric_name(page: Page, color: u32) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            Icon::new(page.icon())
+                .with_size(px(18.))
+                .text_color(hsla(color)),
+        )
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(page.label()),
+        )
+        .child(
+            Icon::new(IconName::ChevronRight)
+                .with_size(px(13.))
+                .text_color(hsla(MUTED)),
+        )
+}
+
+fn metric_head(page: Page, color: u32, load: Option<f64>, model: String) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .min_w_0()
+                .child(metric_name(page, color))
+                .child(label(model).font_features(kit::words()).truncate()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(30.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla(color))
+                .child(load.map_or(DASH.to_owned(), |v| format!("{v:.0}%"))),
+        )
+}
+
+fn summary_head(page: Page, color: u32, value: Option<String>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(metric_name(page, color))
+        .child(
+            div()
+                .text_size(px(18.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(value.unwrap_or_else(|| DASH.to_owned())),
+        )
+}
+
+fn gpu_readings(g: &Gpu) -> Div {
+    let vram = g.mem_used.zip(g.mem_total).filter(|(_, total)| *total > 0);
+    let memory = vram.map_or(DASH.to_owned(), |(used, total)| {
+        format!("{} of {}", format::gib(used), format::bytes(total))
+    });
+    let power = g.power.map(|p| match g.power_limit {
+        Some(limit) => format!("{p:.0} / {limit:.0} W"),
+        None => format!("{p:.0} W"),
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .child(label("Video memory"))
+                .child(label(memory).text_color(hsla(TEXT))),
+        )
+        .child(kit::meter(
+            vram.map_or(0., |(u, t)| kit::share(u, t)),
+            ACCENT_GPU,
+            5.,
+        ))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .child(reading("Clock", g.clock_mhz.map(|v| format!("{v:.0} MHz"))))
+                .child(reading("Power", power))
+                .child(reading("Fan", g.fan.map(|v| format!("{v:.0}%"))))
+                .child(reading("Encoder", g.encoder.map(|v| format!("{v:.0}%")))),
+        )
+}
+
+fn reading(name: &'static str, value: Option<String>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(label(name))
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(value.unwrap_or_else(|| DASH.to_owned())),
+        )
 }
 
 pub(super) fn cpu_subtitle(s: &Summary) -> String {
@@ -246,8 +334,8 @@ pub(super) fn heat_grid(loads: &[f64]) -> impl IntoElement {
                     let a = 0.08 + (load / 100.0).clamp(0.0, 1.0) as f32 * 0.87;
                     div()
                         .flex_1()
-                        .h(px(26.))
-                        .rounded(px(5.))
+                        .h(px(23.))
+                        .rounded(px(3.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -260,157 +348,4 @@ pub(super) fn heat_grid(loads: &[f64]) -> impl IntoElement {
                 // Keep a short last row's tiles the same width as the others.
                 .children((chunk.len()..columns).map(|_| div().flex_1()))
         }))
-}
-
-fn gpu_card(g: Option<&client::Gpu>, s: Option<&Summary>) -> impl IntoElement {
-    let card = card()
-        .flex_grow(1.)
-        .flex_shrink(1.)
-        .flex_basis(px(0.))
-        .min_w(px(300.))
-        .flex()
-        .flex_col()
-        .gap(px(16.))
-        .p(px(16.));
-    let Some(g) = g else {
-        return card.child(card_title("GPU", "")).child(
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(label(if s.is_some() {
-                    "No GPU the collector can read (NVIDIA cards only, for now)"
-                } else {
-                    ""
-                })),
-        );
-    };
-    let vram = match (g.mem_used, g.mem_total) {
-        (Some(used), Some(total)) if total > 0 => Some((used, total)),
-        _ => None,
-    };
-    let row = |name: &'static str, value: String| {
-        div()
-            .flex()
-            .gap(px(12.))
-            .text_size(px(13.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(hsla(MUTED))
-                    .child(name),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(value),
-            )
-    };
-    let reading = |name: &'static str, value: Option<String>| {
-        div()
-            .flex_1()
-            .flex_basis(px(0.))
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(label(name))
-            .child(
-                div()
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .truncate()
-                    .child(value.unwrap_or_else(|| DASH.to_owned())),
-            )
-    };
-    let power = g.power.map(|p| match g.power_limit {
-        Some(limit) => format!("{p:.0} / {limit:.0} W"),
-        None => format!("{p:.0} W"),
-    });
-    card.child(card_title(
-        "GPU",
-        format!("{} · {}", format::gpu_model(&g.name), g.source),
-    ))
-    .child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(20.))
-            .child(
-                div()
-                    .relative()
-                    .size(px(92.))
-                    .flex_none()
-                    .child(graph::ring(
-                        (g.load / 100.0) as f32,
-                        8.0,
-                        hsla(ACCENT_GPU),
-                        hsla(TRACK),
-                    ))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .text_size(px(22.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("{:.0}%", g.load)),
-                            )
-                            .child(label("load").text_size(px(11.))),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .flex_1()
-                    .min_w_0()
-                    .child(row(
-                        "Video memory",
-                        vram.map_or(DASH.to_owned(), |(used, total)| {
-                            format!("{} of {}", format::gib(used), format::bytes(total))
-                        }),
-                    ))
-                    .child(kit::meter(
-                        vram.map_or(0.0, |(used, total)| kit::share(used, total)),
-                        ACCENT_GPU,
-                        6.,
-                    ))
-                    .child(row(
-                        "Video encoder",
-                        g.encoder.map_or(DASH.to_owned(), |e| format!("{e:.0}%")),
-                    )),
-            ),
-    )
-    .child(div().h(px(1.)).bg(hsla(LINE_SOFT)))
-    .child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(12.))
-                    .child(reading("Temperature", g.temp.map(|t| format!("{t:.0} °C"))))
-                    .child(reading("Power", power)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(12.))
-                    .child(reading("Clock", g.clock_mhz.map(|c| format!("{c:.0} MHz"))))
-                    .child(reading("Fan", g.fan.map(|f| format!("{f:.0}%")))),
-            ),
-    )
 }

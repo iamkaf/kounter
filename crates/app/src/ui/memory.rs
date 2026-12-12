@@ -40,7 +40,7 @@ impl Kounter {
                     .flex_col()
                     .gap(px(16.))
                     .child(card_head(
-                        card_title("In use", "Memory programs hold, as a share of all of it"),
+                        card_title("Memory usage", ""),
                         div()
                             .flex()
                             .gap(px(16.))
@@ -140,20 +140,10 @@ impl Kounter {
                         hsla(ACCENT_MEMORY),
                         "Used",
                         Some(s.mem_used),
-                        "held by programs and the kernel",
+                        "Applications and kernel",
                     ))
-                    .child(part(
-                        cache_color,
-                        "Cache",
-                        cache,
-                        "files kept at hand, given back when needed",
-                    ))
-                    .child(part(
-                        hsla(TRACK),
-                        "Free",
-                        s.mem_free,
-                        "not used for anything",
-                    )),
+                    .child(part(cache_color, "Cache", cache, "Reclaimable file cache"))
+                    .child(part(hsla(TRACK), "Free", s.mem_free, "Unallocated memory")),
             )
             .child(kit::stacked(&parts, 12.))
             .child(swap)

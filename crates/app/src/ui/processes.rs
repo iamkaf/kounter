@@ -1,6 +1,6 @@
 //! The Processes screen: the table and its filters, and the details pane with the actions.
 
-use super::kit::{DASH, card, label, mono};
+use super::kit::{DASH, label, mono};
 use super::{Kounter, sidebar_width};
 use crate::actions::{self, PRIORITIES, Signal};
 use crate::client::Detail;
@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 /// How long after "End process" to offer "Force quit" if the process is still there.
 const GRACE: Duration = Duration::from_secs(3);
-const ROW_HEIGHT: f32 = 36.;
+const ROW_HEIGHT: f32 = 34.;
 /// The details pane's width.
-const PANE_WIDTH: f32 = 328.;
+const PANE_WIDTH: f32 = 316.;
 
 /// The rows of the process table, and how they're laid out.
 pub struct ProcessTable {
@@ -161,12 +161,12 @@ pub(super) fn reselect(
 
 fn column_width(c: Col) -> f32 {
     match c {
-        Col::Name => 220.,
-        Col::Pid => 76.,
-        Col::Cpu => 76.,
-        Col::Memory => 90.,
-        Col::Gpu => 62.,
-        Col::Disk => 96.,
+        Col::Name => 120.,
+        Col::Pid => 68.,
+        Col::Cpu => 68.,
+        Col::Memory => 86.,
+        Col::Gpu => 56.,
+        Col::Disk => 92.,
         Col::Threads => 76.,
     }
 }
@@ -199,7 +199,11 @@ impl TableDelegate for ProcessTable {
         };
         Column::new(c.label(), c.label())
             .width(px(width))
-            .min_width(px(if c == Col::Name { 160. } else { 56. }))
+            .min_width(px(if c == Col::Name {
+                column_width(Col::Name)
+            } else {
+                56.
+            }))
             .sort(sort)
             .p_0()
     }
@@ -241,7 +245,7 @@ impl TableDelegate for ProcessTable {
     ) -> impl IntoElement {
         let c = Col::ALL[col_ix];
         div()
-            .pl(px(if c == Col::Name { 16. } else { 12. }))
+            .pl(px(if c == Col::Name { 20. } else { 5. }))
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(hsla(if self.opts.sort.column == c {
@@ -279,10 +283,10 @@ impl TableDelegate for ProcessTable {
             .size_full()
             .flex()
             .items_center()
-            .px(px(12.))
+            .px(px(6.))
             .text_size(px(13.))
             .when(exited, |d| d.opacity(0.45));
-        let number = |d: Div| d;
+        let number = |d: Div| d.justify_end().whitespace_nowrap();
         match Col::ALL[col_ix] {
             Col::Name => {
                 let indent = 4. + f32::from(row.depth) * 20.;
@@ -474,16 +478,16 @@ pub(super) fn chip_frame(id: &'static str, text: &'static str, on: bool) -> Stat
         .px(px(12.))
         .flex()
         .items_center()
-        .rounded(px(15.))
+        .rounded(CONTROL_RADIUS)
         .border_1()
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .map(|d| {
             if on {
-                d.bg(hsla(SURFACE_2))
-                    .text_color(gpui::white())
-                    .border_color(hsla(CHIP_ON_LINE))
+                d.bg(alpha(accent(), 0.16))
+                    .text_color(hsla(link()))
+                    .border_color(alpha(accent(), 0.52))
             } else {
                 d.text_color(hsla(TEXT_2))
                     .border_color(hsla(KBD_LINE))
@@ -520,7 +524,7 @@ fn styled_button(
         .aria_label(text.clone())
         .debug_selector(move || selector.clone())
         .h(px(32.))
-        .px(px(12.))
+        .px(px(8.))
         .flex()
         .items_center()
         .rounded(CONTROL_RADIUS)
@@ -536,10 +540,8 @@ fn styled_button(
 }
 
 fn tile(name: &'static str, value: String) -> Div {
-    card()
-        .rounded(CONTROL_RADIUS)
-        .px(px(12.))
-        .py(px(10.))
+    div()
+        .py(px(5.))
         .flex()
         .flex_col()
         .gap(px(2.))
@@ -556,7 +558,7 @@ fn tile(name: &'static str, value: String) -> Div {
 
 impl Kounter {
     /// Give the name column whatever width the window leaves it.
-    pub(super) fn fit_columns(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn fit_columns(&self, window: &Window, cx: &mut Context<Self>) {
         let others: f32 = Col::ALL
             .iter()
             .filter(|&&c| c != Col::Name)
@@ -565,19 +567,28 @@ impl Kounter {
         // The sidebar's border, and room for the table's scrollbar.
         let free = f32::from(window.viewport_size().width)
             - sidebar_width(window)
-            - PANE_WIDTH
+            - if self.selected_process(cx).is_some() {
+                PANE_WIDTH
+            } else {
+                0.
+            }
             - others
             - 14.;
         let width = free.max(column_width(Col::Name)).floor();
-        self.table.update(cx, |t, cx| {
-            if t.delegate().name_width != width {
+        if self.table.read(cx).delegate().name_width != width {
+            self.table.update(cx, |t, cx| {
                 t.delegate_mut().name_width = width;
                 t.refresh(cx);
-            }
-        });
+            });
+        }
     }
 
-    pub(super) fn processes_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn processes_page(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        self.fit_columns(window, cx);
         let table = self.table.read(cx).delegate();
         let opts = &table.opts;
         let sort = format!(
@@ -647,9 +658,10 @@ impl Kounter {
                 o.mine_only = !o.mine_only
             }))
             .child(div().flex_1())
-            .child(label(status));
+            .child(label(status).truncate());
         let list = div()
             .id("process-list")
+            .debug_selector(|| "process list".to_owned())
             .flex_1()
             .min_w_0()
             .h_full()
@@ -667,8 +679,8 @@ impl Kounter {
             .child(
                 DataTable::new(&self.table)
                     .with_size(Size::Size(px(ROW_HEIGHT)))
-                    .header_row_height(px(40.))
-                    .stripe(false)
+                    .header_row_height(px(36.))
+                    .stripe(true)
                     .bordered(false)
                     .accessibility_label("Processes"),
             );
@@ -678,13 +690,15 @@ impl Kounter {
                 .flex_1()
                 .min_h_0()
                 .child(list)
-                .child(self.details_pane(cx)),
+                .when_some(table.selected, |d, pid| d.child(self.details_pane(pid, cx))),
         )
     }
 
-    fn details_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn details_pane(&self, pid: u32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pane = div()
             .id("details")
+            .debug_selector(|| "inspector".to_owned())
+            .bg(hsla(SURFACE))
             .w(px(PANE_WIDTH))
             .flex_none()
             .h_full()
@@ -694,17 +708,31 @@ impl Kounter {
             .p(px(16.))
             .flex()
             .flex_col()
-            .gap(px(16.));
-        let selected = self.table.read(cx).delegate().selected;
-        let Some(pid) = selected else {
-            return pane.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(label("Select a process to see more.")),
-            );
+            .gap(px(10.));
+        let header = |name, subtitle| {
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(8.))
+                .child(heading(name, subtitle).min_w_0())
+                .child(
+                    div()
+                        .id("close-inspector")
+                        .debug_selector(|| "close inspector".to_owned())
+                        .role(gpui::Role::Button)
+                        .aria_label("Close details")
+                        .flex_none()
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(CONTROL_RADIUS)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(TRACK)))
+                        .on_click(cx.listener(|this, _, _, cx| this.close_details(cx)))
+                        .child(Icon::new(IconName::Close).with_size(px(16.))),
+                )
         };
         let detail = self.data.detail.as_ref().filter(|d| d.pid == pid);
         let Some(d) = detail else {
@@ -715,7 +743,7 @@ impl Kounter {
                 .process(pid)
                 .filter(|p| p.state != b'X')
                 .map(|p| p.name.clone());
-            return pane.child(heading(
+            return pane.child(header(
                 name.clone().unwrap_or_else(|| format!("PID {pid}")),
                 if name.is_some() && self.data.detail_pid != Some(pid) {
                     "Loading…".to_owned()
@@ -768,8 +796,8 @@ impl Kounter {
             .summary
             .as_ref()
             .map_or(60, |s| (60_000 / s.tick_ms.max(1)) as usize);
-        let graph = card()
-            .p(px(12.))
+        let graph = div()
+            .py(px(8.))
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -794,7 +822,7 @@ impl Kounter {
             .as_ref()
             .filter(|(p, _)| *p == pid)
             .map(|(_, text)| text.clone());
-        pane.child(heading(d.name.clone(), parent))
+        pane.child(header(d.name.clone(), parent))
             .child(
                 mono()
                     .text_size(px(12.))
@@ -807,11 +835,19 @@ impl Kounter {
                     .line_height(px(18.))
                     .child(cmdline),
             )
-            .child(div().flex().flex_col().gap(px(8.)).children({
+            .child(div().flex().flex_col().children({
                 let mut tiles = tiles.into_iter().map(|t| t.flex_1().flex_basis(px(0.)));
                 std::iter::from_fn(move || {
                     let first = tiles.next()?;
-                    Some(div().flex().gap(px(8.)).child(first).children(tiles.next()))
+                    Some(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .border_b_1()
+                            .border_color(hsla(LINE))
+                            .child(first)
+                            .children(tiles.next()),
+                    )
                 })
             }))
             .child(graph)
@@ -833,9 +869,9 @@ impl Kounter {
             })
     }
 
-    fn actions(&self, d: &Detail, cx: &mut Context<Self>) -> impl IntoElement {
+    fn actions(&self, d: &Detail, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pid = d.pid;
-        let row = div().flex().flex_wrap().items_center().gap(px(8.));
+        let row = div().flex().flex_wrap().items_center().gap(px(6.));
         match self.processes.pane {
             Pane::Buttons => {
                 let lingering = self.processes.ended.is_some_and(|(p, start, at)| {
@@ -964,8 +1000,25 @@ impl Kounter {
         }
     }
 
+    fn close_details(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().selected = None;
+            t.clear_selection(cx);
+        });
+        self.processes.pane = Pane::Buttons;
+        self._detail = None;
+        cx.notify();
+    }
+
     /// Delete, Enter and Escape on the Processes screen. Returns whether the key was used.
     pub(super) fn processes_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if key == "escape"
+            && self.processes.pane == Pane::Buttons
+            && self.selected_process(cx).is_some()
+        {
+            self.close_details(cx);
+            return true;
+        }
         let Some(d) = self
             .data
             .detail

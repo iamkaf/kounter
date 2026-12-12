@@ -48,7 +48,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often to look for a new Plasma accent.
 const ACCENT_POLL: Duration = Duration::from_secs(2);
 /// The sidebar's width, and its width with icons only, in windows narrower than `NARROW`.
-const SIDEBAR_WIDTH: f32 = 208.;
+const SIDEBAR_WIDTH: f32 = 216.;
 const SIDEBAR_ICONS: f32 = 60.;
 const NARROW: f32 = 1200.;
 
@@ -245,11 +245,10 @@ impl Kounter {
                 this.visible = visibility.is_visible();
                 cx.notify();
             }),
-            cx.observe_window_bounds(window, |this, window, cx| this.fit_columns(window, cx)),
         ];
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let mut this = Self {
+        Self {
             data,
             page: Page::Overview,
             range: Range::Minute,
@@ -272,9 +271,7 @@ impl Kounter {
             _set_tick: None,
             _accent: None,
             _subscriptions: subscriptions,
-        };
-        this.fit_columns(window, cx);
-        this
+        }
     }
 
     /// Show `name` as the machine's name in the title bar.
@@ -340,10 +337,11 @@ impl Kounter {
     pub fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page {
             self.page = page;
+            // Drop keyboard focus from the old page, especially its process filter.
+            self.focus.focus(window, cx);
             self.processes.pane = Pane::Buttons;
             // Another page's list would show for a tick.
             self.data.processes.clear();
-            self.fit_columns(window, cx);
             self.show_processes(cx);
             self.refresh(cx);
             cx.notify();
@@ -631,6 +629,8 @@ impl Kounter {
                 div()
                     .text_size(px(13.))
                     .text_color(hsla(MUTED))
+                    .max_w(px(220.))
+                    .truncate()
                     .child(self.hostname.clone()),
             );
         let filter = (self.page == Page::Processes).then(|| {
@@ -655,6 +655,7 @@ impl Kounter {
                     div().flex_1().min_w_0().child(
                         Input::new(&self.filter)
                             .appearance(false)
+                            .cleanable(true)
                             .aria_label("Filter processes"),
                     ),
                 )
@@ -700,21 +701,25 @@ impl Kounter {
 
     fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let icons = narrow(window);
-        let mut items = Vec::with_capacity(Page::ALL.len());
-        for page in Page::ALL {
-            items.push(self.nav_item(page, icons, cx));
-        }
+        let items = Page::ALL.map(|page| self.nav_item(page, icons, cx));
         div()
             .flex()
             .flex_col()
             .flex_none()
             .w(px(sidebar_width(window)))
+            .bg(hsla(SURFACE))
             .px(px(10.))
             .py(px(12.))
             .gap(px(2.))
             .border_r_1()
             .border_color(hsla(LINE_SOFT))
-            .children(items)
+            .children(items.into_iter().enumerate().map(|(i, item)| {
+                div()
+                    .when(i == 2, |d| {
+                        d.child(div().mx(px(10.)).my(px(12.)).h(px(1.)).bg(hsla(LINE)))
+                    })
+                    .child(item)
+            }))
             .child(div().flex_1())
             .child(self.nav_item(Page::Settings, icons, cx))
             .child(div().h(px(10.)))
@@ -737,26 +742,35 @@ impl Kounter {
             .flex()
             .items_center()
             .gap(px(10.))
-            .h(px(36.))
+            .h(px(40.))
             .px(px(10.))
             .rounded(CONTROL_RADIUS)
             .cursor_pointer()
-            .text_size(px(13.))
+            .text_size(px(14.))
             .map(|d| {
                 if active {
-                    d.bg(hsla(SURFACE_2))
+                    d.bg(alpha(accent(), 0.15))
                         .text_color(hsla(TEXT))
                         .font_weight(FontWeight::MEDIUM)
                 } else {
                     d.text_color(hsla(TEXT_2))
-                        .hover(|s| s.bg(hsla(SURFACE)).text_color(hsla(TEXT)))
+                        .hover(|s| s.bg(hsla(SURFACE_2)).text_color(hsla(TEXT)))
                 }
             })
             .on_click(cx.listener(move |this, _, window, cx| this.go(page, window, cx)))
             .child(
                 Icon::new(page.icon())
-                    .with_size(px(16.))
-                    .text_color(hsla(if active { accent() } else { MUTED })),
+                    .with_size(px(17.))
+                    .text_color(hsla(match page {
+                        Page::Cpu => accent(),
+                        Page::Gpu => ACCENT_GPU,
+                        Page::Memory => ACCENT_MEMORY,
+                        Page::Disks => ACCENT_DISK,
+                        Page::Network => ACCENT_NETWORK,
+                        Page::Sensors => WARM,
+                        _ if active => link(),
+                        _ => MUTED,
+                    })),
             );
         if icons {
             let tip: SharedString = match self.nav_value(page) {
@@ -815,10 +829,8 @@ impl Kounter {
             .gap(px(3.))
             .px(px(12.))
             .py(px(10.))
-            .rounded(CONTROL_RADIUS)
-            .bg(hsla(SURFACE))
-            .border_1()
-            .border_color(hsla(LINE_SOFT))
+            .border_t_1()
+            .border_color(hsla(LINE))
             .child(
                 div()
                     .flex()
@@ -858,7 +870,7 @@ impl Kounter {
                 .cursor_pointer()
                 .map(|d| {
                     if active {
-                        d.bg(hsla(TRACK)).text_color(hsla(TEXT))
+                        d.bg(alpha(accent(), 0.16)).text_color(hsla(link()))
                     } else {
                         d.text_color(hsla(MUTED))
                             .hover(|s| s.text_color(hsla(TEXT)))
@@ -898,8 +910,8 @@ impl Kounter {
             .summary
             .as_ref()
             .and_then(|s| s.processes)
-            .map(|n| format!("All {n}"))
-            .unwrap_or_else(|| "All".to_owned());
+            .map(|n| format!("View all {n}"))
+            .unwrap_or_else(|| "View all".to_owned());
         let gpu = self.data.summary.as_ref().is_some_and(|s| s.gpu.is_some());
         let columns: Vec<Column> = Column::ALL
             .into_iter()
@@ -909,6 +921,7 @@ impl Kounter {
             .flex()
             .items_center()
             .h(px(32.))
+            .bg(alpha(BG, 0.4))
             .border_b_1()
             .border_color(hsla(LINE_SOFT))
             .text_size(px(12.))
@@ -1042,7 +1055,11 @@ impl Column {
 
     /// A cell of this column; the one drawn as a bar is wider.
     fn cell(self, wide: bool) -> Div {
-        let d = div().px(px(12.)).min_w_0().flex_none();
+        let d = div()
+            .px(px(12.))
+            .min_w_0()
+            .flex_none()
+            .when(self != Column::Name, |d| d.text_right());
         match self {
             Column::Name => d.flex_1().flex_basis(px(0.)).pl(px(16.)),
             _ if wide => d.w(px(240.)),
@@ -1050,7 +1067,7 @@ impl Column {
             Column::Cpu => d.w(px(80.)),
             Column::Memory => d.w(px(100.)),
             Column::Gpu => d.w(px(70.)),
-            Column::Disk => d.w(px(104.)).pr(px(16.)),
+            Column::Disk => d.w(px(120.)).pr(px(16.)),
         }
     }
 
@@ -1108,14 +1125,14 @@ fn bar(value: f64, peak: f64, color: u32, text: String) -> impl IntoElement {
         .items_center()
         .gap(px(10.))
         .child(kit::meter(frac, color, 4.).flex_1())
-        .child(div().w(px(72.)).flex_none().text_right().child(text))
+        .child(div().w(px(76.)).flex_none().text_right().child(text))
 }
 
 impl Render for Kounter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page: AnyElement = match self.page {
             Page::Overview => self.overview(cx).into_any_element(),
-            Page::Processes => self.processes_page(cx).into_any_element(),
+            Page::Processes => self.processes_page(window, cx).into_any_element(),
             Page::Cpu => self.cpu_page(cx).into_any_element(),
             Page::Memory => self.memory_page(cx).into_any_element(),
             Page::Gpu => self.gpu_page(cx).into_any_element(),
@@ -1128,10 +1145,13 @@ impl Render for Kounter {
         let content = if self.page == Page::Processes {
             div().flex_1().min_w_0().child(page)
         } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(div().id("page").size_full().overflow_y_scroll().child(page))
+            div().flex_1().min_w_0().child(
+                div()
+                    .id(("page", self.page as usize))
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(page),
+            )
         };
         div()
             .size_full()

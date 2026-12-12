@@ -40,6 +40,11 @@ fn slash_focuses_the_filter_and_then_types(cx: &mut TestAppContext) {
     // With the filter focused, `/` is just a character.
     cx.simulate_input("fire/");
     assert_eq!(cx.read(|cx| view.read(cx).filter_text(cx)), "fire/");
+    click(cx, "nav Overview");
+    assert!(!focused(cx));
+    cx.simulate_keystrokes("/");
+    assert!(focused(cx));
+    assert_eq!(cx.read(|cx| view.read(cx).filter_text(cx)), "fire/");
 }
 
 #[gpui::test]
@@ -142,6 +147,27 @@ fn open_processes(
     view.update(cx, |v, cx| v.show(list, None, cx));
     cx.run_until_parked();
     (view, cx)
+}
+
+#[gpui::test]
+fn inspector_follows_selection_and_gives_the_table_its_width_back(cx: &mut TestAppContext) {
+    let (view, cx) = open_processes(cx, vec![process(10, 1, "editor", 5.0)]);
+    let window = cx.update(|window, _| window.window_handle());
+    cx.simulate_window_resize(window, gpui::size(gpui::px(960.), gpui::px(640.)));
+    cx.run_until_parked();
+    let width = |cx: &mut VisualTestContext| cx.debug_bounds("process list").unwrap().size.width;
+    let full = width(cx);
+    assert!(cx.debug_bounds("inspector").is_none());
+    click(cx, "process 10");
+    assert!(cx.debug_bounds("inspector").is_some());
+    assert!(width(cx) < full);
+    click(cx, "close inspector");
+    assert_eq!(cx.read(|cx| view.read(cx).selected_process(cx)), None);
+    assert_eq!(width(cx), full);
+    click(cx, "process 10");
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("inspector").is_none());
+    assert_eq!(width(cx), full);
 }
 
 #[gpui::test]

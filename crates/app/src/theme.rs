@@ -22,7 +22,7 @@ pub fn link() -> u32 {
 /// The second line of a pair drawn in one metric's color (write next to read, up next to
 /// down): the same hue, darker, so the two tell apart in a chart and a legend.
 pub fn second(color: u32) -> u32 {
-    mix(color, BG, 0.5)
+    mix(color, BG, 0.34)
 }
 
 /// `a` moved `t` (0 to 1) of the way to `b`, per channel.
@@ -55,18 +55,18 @@ fn apply_accent(theme: &mut Theme) {
     theme.tokens = ThemeTokens::from(&theme.colors);
 }
 
-pub const BG: u32 = 0x0E0F12;
-pub const SURFACE: u32 = 0x15171B;
-pub const SURFACE_2: u32 = 0x1B1E23;
-pub const LINE: u32 = 0x262A31;
-pub const LINE_SOFT: u32 = 0x1F2228;
-pub const INSET_LINE: u32 = 0x22262C;
-pub const TRACK: u32 = 0x23272E;
-pub const GRID: u32 = 0x22262C;
-pub const TEXT: u32 = 0xE9EBEE;
-pub const TEXT_2: u32 = 0xC9CDD3;
-pub const MUTED: u32 = 0xA2A8B3;
-pub const KBD_LINE: u32 = 0x2C3038;
+pub const BG: u32 = 0x16191F;
+pub const SURFACE: u32 = 0x20242C;
+pub const SURFACE_2: u32 = 0x2B313C;
+pub const LINE: u32 = 0x323944;
+pub const LINE_SOFT: u32 = 0x2B313A;
+pub const INSET_LINE: u32 = 0x343B46;
+pub const TRACK: u32 = 0x38404C;
+pub const GRID: u32 = 0x343B46;
+pub const TEXT: u32 = 0xF3F5F8;
+pub const TEXT_2: u32 = 0xD6DCE5;
+pub const MUTED: u32 = 0xAFB9C8;
+pub const KBD_LINE: u32 = 0x414B5A;
 /// Kounter's own accent: the CPU series, heat grid and focus rings, unless the system accent
 /// is followed. See [`accent`].
 pub const ACCENT_CPU: u32 = 0x5CC8FF;
@@ -85,17 +85,15 @@ pub const DANGER_BG: u32 = 0x3A1E22;
 pub const DANGER_LINE: u32 = 0x5A2A30;
 pub const DANGER_TEXT: u32 = 0xFFC2C8;
 /// The selected row in a table.
-pub const SELECTED: u32 = 0x1A2530;
-/// A chosen chip's border.
-pub const CHIP_ON_LINE: u32 = 0x3A4A58;
+pub const SELECTED: u32 = 0x293E50;
 
 pub const SANS: &str = "Inter";
 pub const MONO: &str = "JetBrains Mono";
 
-pub const CARD_RADIUS: Pixels = px(12.);
-pub const CONTROL_RADIUS: Pixels = px(8.);
-pub const GAP: Pixels = px(16.);
-pub const PAGE_PADDING: Pixels = px(20.);
+pub const CARD_RADIUS: Pixels = px(9.);
+pub const CONTROL_RADIUS: Pixels = px(6.);
+pub const GAP: Pixels = px(14.);
+pub const PAGE_PADDING: Pixels = px(24.);
 
 pub fn hsla(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -139,7 +137,7 @@ pub fn init(cx: &mut App) {
     c.input = hsla(LINE);
     c.muted = hsla(SURFACE_2);
     c.muted_foreground = hsla(MUTED);
-    c.title_bar = hsla(BG);
+    c.title_bar = hsla(SURFACE);
     c.title_bar_border = hsla(LINE_SOFT);
     c.window_border = hsla(LINE);
     c.popover = hsla(SURFACE);
@@ -148,13 +146,13 @@ pub fn init(cx: &mut App) {
     c.secondary_hover = hsla(TRACK);
     c.secondary_foreground = hsla(TEXT);
     c.table = hsla(BG);
-    c.table_head = hsla(BG);
+    c.table_head = hsla(SURFACE);
     c.table_head_foreground = hsla(MUTED);
-    c.table_row_border = hsla(LINE_SOFT);
+    c.table_row_border = gpui::transparent_black();
     c.table_hover = hsla(SURFACE);
     c.table_active = hsla(SELECTED);
     c.table_active_border = hsla(SELECTED);
-    c.table_even = hsla(BG);
+    c.table_even = hsla(mix(BG, SURFACE, 0.38));
     c.scrollbar = gpui::transparent_black();
     c.scrollbar_thumb = hsla(KBD_LINE);
     c.scrollbar_thumb_hover = hsla(MUTED);
