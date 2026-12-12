@@ -142,7 +142,7 @@ impl Kounter {
     }
 
     fn filesystems_card(&self) -> impl IntoElement {
-        let list = &self.data.filesystems;
+        let list = self.data.filesystems.as_deref().unwrap_or_default();
         let rows = list.iter().enumerate().map(|(i, fs)| {
             let used = kit::share(fs.used, fs.total);
             let color = if used >= 0.95 {
@@ -157,6 +157,7 @@ impl Kounter {
                 None => (fs.device.clone(), String::new()),
             };
             div()
+                .debug_selector(move || format!("filesystem {i}"))
                 .flex()
                 .items_center()
                 .gap(px(16.))
@@ -221,7 +222,12 @@ impl Kounter {
             )))
             .children(rows)
             .when(list.is_empty(), |c| {
-                c.child(kit::empty("No filesystems found."))
+                let (message, selector) = if self.data.filesystems.is_some() {
+                    ("No filesystems found.", "no filesystems")
+                } else {
+                    ("Loading filesystems…", "loading filesystems")
+                };
+                c.child(kit::empty(message).debug_selector(move || selector.into()))
             })
             .child(div().h(px(6.)))
     }

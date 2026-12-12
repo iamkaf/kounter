@@ -279,7 +279,8 @@ pub struct Data {
     pub processes_filter: String,
     /// What the Disks, Network and Sensors pages show, as of the last tick they were open.
     pub disks: Vec<DiskInfo>,
-    pub filesystems: Vec<FilesystemInfo>,
+    /// None until the first mount usage reply for this visit to Disks.
+    pub filesystems: Option<Vec<FilesystemInfo>>,
     pub interfaces: Vec<InterfaceInfo>,
     pub sensors: Vec<SensorInfo>,
     /// Recent readings of each disk (read, write), interface (down, up) and sensor, kept
@@ -729,7 +730,7 @@ impl Data {
             self.disks = disks;
         }
         if let Some(filesystems) = u.filesystems {
-            self.filesystems = filesystems;
+            self.filesystems = Some(filesystems);
         }
         if let Some(interfaces) = u.interfaces {
             self.interfaces = interfaces;
@@ -821,7 +822,7 @@ impl Data {
             self.disks = disks;
         }
         if let Some(filesystems) = u.filesystems {
-            self.filesystems = filesystems;
+            self.filesystems = Some(filesystems);
         }
         if let Some(interfaces) = u.interfaces {
             if fresh {
@@ -1004,12 +1005,12 @@ pub(crate) mod tests {
             ..Update::default()
         });
         data.apply(tick);
-        assert_eq!(data.filesystems.len(), 1);
+        assert_eq!(data.filesystems.as_ref().unwrap().len(), 1);
         data.apply_page(Update {
             filesystems: Some(Vec::new()),
             ..Update::default()
         });
-        assert!(data.filesystems.is_empty());
+        assert!(data.filesystems.unwrap().is_empty());
     }
 
     #[test]

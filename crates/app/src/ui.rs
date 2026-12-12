@@ -194,6 +194,7 @@ impl Kounter {
                     this._page = None;
                     this._detail = None;
                     this.proxy = None;
+                    this.data.filesystems = None;
                 }
             },
         ));
@@ -372,6 +373,9 @@ impl Kounter {
             self.processes.pending = None;
             // Another page's list would show for a tick.
             self.data.processes.clear();
+            if page == Page::Disks {
+                self.data.filesystems = None;
+            }
             self.show_processes(cx);
             self.refresh(cx);
             cx.notify();

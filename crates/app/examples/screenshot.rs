@@ -315,7 +315,7 @@ fn sample_data(page: Page) -> Data {
                 size: 4_000_787_030_016,
             },
         ],
-        filesystems: vec![
+        filesystems: Some(vec![
             FilesystemInfo {
                 device: "nvme0n1p3".to_owned(),
                 fstype: "btrfs".to_owned(),
@@ -344,7 +344,7 @@ fn sample_data(page: Page) -> Data {
                 used: 3_620_000_000_000,
                 total: 3_940_000_000_000,
             },
-        ],
+        ]),
         interfaces: vec![
             InterfaceInfo {
                 name: "enp6s0".to_owned(),

@@ -533,6 +533,57 @@ fn pinning_a_spike_replays_only_the_matching_sample(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn disks_wait_for_a_reply_before_reporting_no_filesystems(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    cx.simulate_keystrokes("ctrl-6");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("no filesystems").is_none());
+    assert!(cx.debug_bounds("loading filesystems").is_some());
+
+    view.update(cx, |v, cx| {
+        v.set_data(
+            Data {
+                status: Status::Running,
+                filesystems: Some(vec![]),
+                ..Data::default()
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("no filesystems").is_some());
+    assert!(cx.debug_bounds("loading filesystems").is_none());
+}
+
+#[gpui::test]
+fn disks_do_not_show_mount_usage_from_a_previous_visit(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    cx.simulate_keystrokes("ctrl-6");
+    view.update(cx, |v, cx| {
+        v.set_data(
+            Data {
+                status: Status::Running,
+                filesystems: Some(vec![kounter_proto::FilesystemInfo {
+                    device: "sda1".into(),
+                    fstype: "ext4".into(),
+                    mounts: vec!["/mnt/archive".into()],
+                    used: 1,
+                    total: 2,
+                }]),
+                ..Data::default()
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("filesystem 0").is_some());
+    cx.simulate_keystrokes("ctrl-1 ctrl-6");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("filesystem 0").is_none());
+    assert!(cx.debug_bounds("loading filesystems").is_some());
+}
+
+#[gpui::test]
 fn sensors_filter_across_chips(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     choose(cx, "hardware menu", 5);
