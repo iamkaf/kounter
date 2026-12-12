@@ -403,15 +403,17 @@ impl Kounter {
     /// Take a tick's data.
     fn apply(&mut self, update: client::Update, cx: &mut Context<Self>) {
         let was_running = self.data.status == Status::Running;
-        let record = self.page == Page::Overview && update.has_processes();
+        let has_processes = update.has_processes();
         self.data.apply(update);
-        if record {
-            self.history.record(&self.data);
+        if has_processes {
+            if self.page == Page::Overview {
+                self.history.record(&self.data);
+            }
+            self.show_processes(cx);
         }
         if self.pending_tick.is_some() && self.pending_tick == self.data.last_tick() {
             self.pending_tick = None;
         }
-        self.show_processes(cx);
         // A frozen plot with a recorded ranking has no live pixels. Still apply
         // every tick for resume, the comparison with now and collector recovery.
         if !was_running || self.history.recording().is_none() {
@@ -428,10 +430,12 @@ impl Kounter {
         if self.data.processes_filter != self.filter_text(cx) {
             return;
         }
-        let list = self.data.processes.clone();
-        let filter = self.data.processes_filter.clone();
+        // On Processes the table owns the list. Rankings use the separate
+        // top-N query on the other pages.
+        let list = std::mem::take(&mut self.data.processes);
         self.table.update(cx, |t, cx| {
-            t.delegate_mut().set_processes(list, &filter);
+            t.delegate_mut()
+                .set_processes(list, &self.data.processes_filter);
             reselect(t, cx);
             cx.notify();
         });

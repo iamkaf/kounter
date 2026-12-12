@@ -424,8 +424,8 @@ fresh collector and real window for each trial, using temporary configuration
 and state, a private bus without activation, and a 1280×960 Xvfb display. It
 uses Ctrl+2 and Ctrl+3 on that display and checks the requests for the full
 process list and per-thread history before measuring Processes and CPU. Leave
-the window at its opening size. Xvfb lacks DRI3 on this machine, so these CPU
-numbers include software rendering and don't predict GPU-backed Plasma costs.
+the window at its opening size. Xvfb lacks DRI3 on this machine. Its rendering
+path and refresh loop differ from Plasma on Wayland, so compare like with like.
 
 By default, take three 30 s runs per view at 1 Hz and report the median of
 each column. Use `--bin target/before target/release` for alternating builds
@@ -496,3 +496,57 @@ page. In five batches of 40 calls against an idle release collector on a
 private bus, the median collector work per `Filesystems` call was 80 µs of
 CPU and nine reads. This avoids parsing mountinfo and asking each filesystem
 for its capacity while those values aren't displayed.
+
+### Processes table
+
+The table owns the received list and indexes it by PID. A held row only
+needs a separate copy when its process exits. To isolate allocations, count
+allocator calls and requested bytes during transfer to the table and
+`ProcessTable::set_processes` in an optimized build. Exclude construction of
+the input and include tree layout. For 1,000 rows (PIDs 1 through 1,000,
+parent set to `pid / 8`, names `worker{pid}`, app `editor` on even PIDs,
+CPU `(pid * 13) % 50`), the median of 41 refreshes went from 3,275 allocations
+and 517,086 bytes to 274 and 192,692 bytes. The resident memory figures below
+include the rest of the app and collector.
+
+### Reading and rendering checks
+
+Run old and new collectors side by side on separate private buses. At each
+of 250, 500, 1,000, 2,000 and 5,000 ms, both reported the same tick, sequence
+number, 40 summary keys, hardware totals and device metadata. Every field
+of a shared idle process matched. Live samples were taken independently.
+Across those five pairs, total CPU differed by about 0.07 percentage points at most
+and used memory by at most 47 MiB. In the 1 s pair, 966 of 969 common PIDs
+were within 0.1 percentage points of one another on CPU.
+
+The old and new screenshot examples with the same synthetic readings produced
+byte-identical PNGs for all nine pages, a pinned Overview (`--pin 24`) and
+the process list without an inspector (`--list`), all at 1280×960 and 2×.
+
+### Alternating release builds at 1 Hz
+
+Save both binaries from `1d55214` in `target/before` and put the new release
+build in `target/release`. To reproduce the comparison, run
+
+```sh
+nice -n 19 tools/measure.py --bin target/before target/release \
+    --pages overview processes --seconds 15 --runs 3
+```
+
+Medians of three runs per build and page, on a busy machine with other
+builds running. CPU includes the app and collector. Startup always ends
+at the first live Overview data, before any page switch.
+
+| Page | Build | CPU (% of a core) | Peak RSS (MiB) | Steady RSS (MiB) | Voluntary switches/s | First data (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| Overview | 0.6.0 | 5.19 | 269.15 | 269.00 | 273.10 | 750 |
+| Overview | Updated | 4.88 | 268.41 | 268.20 | 269.78 | 442 |
+| Processes | 0.6.0 | 4.91 | 277.06 | 276.96 | 274.86 | 420 |
+| Processes | Updated | 4.90 | 275.44 | 275.33 | 271.34 | 479 |
+
+CPU ranges overlapped on both pages. Overview went from 4.92–5.20% to
+4.39–5.04% and Processes from 4.35–5.51% to 4.05–5.43%. The Processes CPU
+median was effectively unchanged. Peak and steady RSS were lower in every
+pair. Across all six starts per build, median first data was 576 ms before
+and 473 ms after. Scheduling variation was large enough that these runs
+cannot establish a startup speedup.
