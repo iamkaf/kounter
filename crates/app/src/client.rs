@@ -438,6 +438,7 @@ pub struct Want {
     /// Each hardware thread's history, for the CPU page.
     pub thread_history: bool,
     pub disks: bool,
+    pub filesystems: bool,
     pub interfaces: bool,
     pub sensors: bool,
 }
@@ -463,7 +464,8 @@ pub struct Update {
     processes: Option<(Vec<ProcessInfo>, String)>,
     /// The process asked about, and its details unless it is gone.
     detail: Option<(u32, Option<Detail>)>,
-    disks: Option<(Vec<DiskInfo>, Vec<FilesystemInfo>)>,
+    disks: Option<Vec<DiskInfo>>,
+    filesystems: Option<Vec<FilesystemInfo>>,
     interfaces: Option<Vec<InterfaceInfo>>,
     sensors: Option<Vec<SensorInfo>>,
 }
@@ -597,10 +599,10 @@ async fn page_extras(
         u.detail = Some((pid, detail(proxy, pid).await?));
     }
     if want.disks {
-        u.disks = Some((
-            optional(proxy.disks().await)?,
-            optional(proxy.filesystems().await)?,
-        ));
+        u.disks = Some(optional(proxy.disks().await)?);
+    }
+    if want.filesystems {
+        u.filesystems = Some(optional(proxy.filesystems().await)?);
     }
     if want.interfaces {
         u.interfaces = Some(optional(proxy.interfaces().await)?);
@@ -662,8 +664,10 @@ impl Data {
         if let Some((pid, detail)) = u.detail {
             self.set_detail(pid, detail);
         }
-        if let Some((disks, filesystems)) = u.disks {
+        if let Some(disks) = u.disks {
             self.disks = disks;
+        }
+        if let Some(filesystems) = u.filesystems {
             self.filesystems = filesystems;
         }
         if let Some(interfaces) = u.interfaces {
@@ -737,13 +741,15 @@ impl Data {
             self.set_detail(pid, detail);
         }
         let fresh = self.recent.begin(s.seq);
-        if let Some((disks, filesystems)) = u.disks {
+        if let Some(disks) = u.disks {
             if fresh {
                 for d in &disks {
                     self.recent.push_pair(&d.name, d.read, d.write);
                 }
             }
             self.disks = disks;
+        }
+        if let Some(filesystems) = u.filesystems {
             self.filesystems = filesystems;
         }
         if let Some(interfaces) = u.interfaces {
@@ -799,6 +805,30 @@ pub(crate) mod tests {
         d.apply(update(6, 4.0, None));
         assert_eq!(d.cpu.len(), 4);
         assert_eq!(d.status, Status::Running);
+    }
+
+    #[test]
+    fn a_disk_history_tick_does_not_replace_a_newer_mount_list() {
+        let mut data = Data::default();
+        let mut tick = update(1, 1.0, None);
+        tick.disks = Some(Vec::new());
+        data.apply_page(Update {
+            filesystems: Some(vec![FilesystemInfo {
+                device: "disk".into(),
+                fstype: "ext4".into(),
+                mounts: vec!["/".into()],
+                used: 1,
+                total: 2,
+            }]),
+            ..Update::default()
+        });
+        data.apply(tick);
+        assert_eq!(data.filesystems.len(), 1);
+        data.apply_page(Update {
+            filesystems: Some(Vec::new()),
+            ..Update::default()
+        });
+        assert!(data.filesystems.is_empty());
     }
 
     #[test]

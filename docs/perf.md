@@ -486,3 +486,13 @@ received the signals and polled timers. The collector keeps sampling system
 history. `tools/measure.py --pages hidden --tick 250 --seconds 8` checks for
 no collector calls during measurement and a process query after remapping.
 The app's separate activation connection stays up.
+
+### Filesystem usage only on Disks
+
+A private bus trace at 250 ms showed seven `Filesystems` calls in seven
+Overview ticks, now zero. On Disks both builds made eight calls (entry plus
+seven ticks). Disk and interface graphs still get the same samples on every
+page. In five batches of 40 calls against an idle release collector on a
+private bus, the median collector work per `Filesystems` call was 80 µs of
+CPU and nine reads. This avoids parsing mountinfo and asking each filesystem
+for its capacity while those values aren't displayed.

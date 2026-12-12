@@ -155,6 +155,7 @@ fn live_data(page: Page) -> zbus::Result<Data> {
             },
             thread_history: page == Page::Cpu,
             disks: page == Page::Disks,
+            filesystems: page == Page::Disks,
             interfaces: page == Page::Network,
             sensors: page == Page::Sensors,
             ..Want::default()

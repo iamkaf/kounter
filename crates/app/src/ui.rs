@@ -322,6 +322,8 @@ impl Kounter {
             // drawn when its page opens.
             disks: true,
             interfaces: true,
+            // Mount usage has no graph. Fetch it on entry and each tick on Disks.
+            filesystems: self.page == Page::Disks,
             ..Want::default()
         };
         match self.page {
