@@ -176,6 +176,8 @@ pub struct PidStat<'a> {
     pub ppid: u32,
     /// `PF_*` flags; see [`PF_KTHREAD`].
     pub flags: u32,
+    /// Minor page faults, including copy-on-write faults (field 10).
+    pub minflt: u64,
     /// User + system time, jiffies.
     pub cpu_ticks: u64,
     pub nice: i32,
@@ -203,7 +205,8 @@ pub fn pid_stat(buf: &[u8]) -> Option<PidStat<'_>> {
     let ppid = u32::try_from(parse_u64(it.next()?)?).ok()?;
     let mut it = it.skip(4);
     let flags = u32::try_from(parse_u64(it.next()?)?).ok()?;
-    let mut it = it.skip(4);
+    let minflt = parse_u64(it.next()?)?;
+    let mut it = it.skip(3);
     let utime = parse_u64(it.next()?)?;
     let stime = parse_u64(it.next()?)?;
     let mut it = it.skip(3);
@@ -216,6 +219,7 @@ pub fn pid_stat(buf: &[u8]) -> Option<PidStat<'_>> {
         state,
         ppid,
         flags,
+        minflt,
         cpu_ticks: utime + stime,
         nice,
         threads,
@@ -708,6 +712,7 @@ mod tests {
     fn pid_stat_plain() {
         let s = pid_stat(PID_STAT).unwrap();
         assert_eq!(s.comm, b"plasmashell");
+        assert_eq!(s.minflt, 1_165_031);
         assert!(s.threads > 1);
         assert!(s.start_time > 0);
     }

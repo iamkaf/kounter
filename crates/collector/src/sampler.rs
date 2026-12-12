@@ -62,7 +62,8 @@ struct Proc {
     cpu_ticks: u64,
     cpu: f64,
     memory: u64,
-    rss: u64,
+    /// Resident pages and minor faults at the last successful statm read.
+    memory_sample: Option<(u64, u64)>,
     /// `/proc/[pid]/{stat,statm,io}`, kept open between ticks: re-reading an open file from
     /// offset 0 costs a fraction of opening it again. Once the process exits, reads fail with
     /// ESRCH, even if its PID has been reused.
@@ -650,6 +651,7 @@ impl Collector {
             threads,
             start_time,
             rss_pages,
+            minflt,
             ..
         } = st;
         if let Some(comm) = comm {
@@ -694,12 +696,13 @@ impl Collector {
         if p.kernel_thread {
             return Some(threads);
         }
-        // Most processes sit idle; while their resident size stays put, so does the rest.
-        if rss_pages * self.page_size != p.rss
+        // A copy-on-write fault can replace a shared page with a private one at fixed RSS.
+        // Keep skipping statm for idle processes. Retry a failed read on the next scan.
+        if p.memory_sample != Some((rss_pages, minflt))
             && let Ok(n) = read_held(&mut p.statm, &mut self.path, pid, "statm", &mut self.buf)
             && let Some((resident, shared)) = parse::statm(&self.buf[..n])
         {
-            p.rss = resident * self.page_size;
+            p.memory_sample = Some((resident, minflt));
             p.memory = resident.saturating_sub(shared) * self.page_size;
         }
 
@@ -1151,7 +1154,7 @@ impl Proc {
             cpu_ticks: 0,
             cpu: 0.0,
             memory: 0,
-            rss: 0,
+            memory_sample: None,
             stat: None,
             statm: None,
             io: None,
@@ -1754,6 +1757,25 @@ mod tests {
         assert_eq!(c.net_peak(), (52e6, NET_PEAK_FLOOR));
         c.sample();
         assert!(c.summary().contains_key(summary::NET_PEAK_DOWN));
+    }
+
+    #[test]
+    fn private_memory_refreshes_after_faults_at_fixed_rss() {
+        let stat = parse::pid_stat(include_bytes!("../tests/fixtures/pid_stat")).unwrap();
+        let mut c = Collector::new(MIN_TICK);
+        let mut p = Proc::new(stat.start_time, false);
+        p.comm = stat.comm.into();
+        p.app_settled = true;
+        p.io_denied = true;
+        // Both handles point to fixtures. Simulate an earlier reading with the same RSS
+        // as stat, fewer faults and just 48 private pages.
+        p.stat = Some(File::open("tests/fixtures/pid_stat").unwrap());
+        p.statm = Some(File::open("tests/fixtures/pid_statm").unwrap());
+        p.memory_sample = Some((stat.rss_pages, stat.minflt - 1));
+        p.memory = 48 * c.page_size;
+        c.procs.insert(1, p);
+        assert_eq!(c.sample_process(1, None, 0.0), Some(stat.threads));
+        assert_eq!(c.procs[&1].memory, (90_577 - 36_356) * c.page_size);
     }
 
     #[test]
