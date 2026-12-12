@@ -331,7 +331,8 @@ impl Kounter {
             Page::Overview | Page::Cpu | Page::Memory | Page::Gpu | Page::Disks => {
                 want.processes = Processes::Top(TOP_ROWS, self.rank.key());
                 want.detail = self.inspected;
-                want.thread_history = self.page == Page::Cpu && !self.data.thread_history_full;
+                want.thread_history = self.page == Page::Cpu;
+                want.thread_history_full = self.data.thread_history_full;
             }
             Page::Processes => {
                 want.processes = Processes::All;
@@ -1010,13 +1011,17 @@ mod tests {
     #[cfg(feature = "test-support")]
     #[gpui::test]
     fn a_new_collector_cannot_inherit_graphs_or_recorded_rankings(cx: &mut gpui::TestAppContext) {
-        use super::{Data, Kounter, client::tests::fetch_from_new_collector};
+        use super::{
+            Data, Kounter,
+            client::tests::{fetch_graphs, sample_collector},
+        };
         cx.update(crate::init);
         let (view, cx) =
             cx.add_window_view(|window, cx| Kounter::with_data(Data::default(), window, cx));
         view.update(cx, |v, cx| {
             // The old collector had a different workload, at the same sampling rate.
-            v.apply(fetch_from_new_collector(v.want(cx)), cx);
+            let (_old, proxy) = sample_collector();
+            v.apply(fetch_graphs(&proxy, v.want(cx)), cx);
             v.data.cpu = [25., 26.].into_iter().collect();
             v.data.recent.push("temp", 70.);
             v.data.summary.as_mut().unwrap().seq = 120;
@@ -1026,12 +1031,41 @@ mod tests {
             assert!(v.history.recording().is_some());
 
             // Reconnect when the replacement also happens to be at 121.
-            v.apply(fetch_from_new_collector(v.want(cx)), cx);
+            let (_new, proxy) = sample_collector();
+            v.apply(fetch_graphs(&proxy, v.want(cx)), cx);
             assert_eq!(v.data.cpu.last(5), [10., 20., 81.]);
             assert!(v.data.recent.single("temp").is_none());
             assert!(v.history.frozen.is_none());
             v.pin_sample(1);
             assert!(v.history.recording().is_none());
+        });
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn cpu_page_refills_thread_graphs_on_the_first_tick_after_a_gap(cx: &mut gpui::TestAppContext) {
+        use super::{
+            Data, Kounter, Page,
+            client::tests::{fetch_graphs, sample_collector},
+        };
+        cx.update(crate::init);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Kounter::with_data(Data::default(), window, cx));
+        view.update(cx, |v, cx| {
+            let (_server, proxy) = sample_collector();
+            v.page = Page::Cpu;
+            v.apply(fetch_graphs(&proxy, v.want(cx)), cx);
+            assert!(v.data.thread_history_full);
+            v.data.thread_history[0] = [12., 27.].into_iter().collect();
+
+            // Probing the same tick must not fetch every thread again.
+            v.apply(fetch_graphs(&proxy, v.want(cx)), cx);
+            assert_eq!(v.data.thread_history[0].last(5), [12., 27.]);
+
+            v.data.summary.as_mut().unwrap().seq = 50;
+            v.apply(fetch_graphs(&proxy, v.want(cx)), cx);
+            assert_eq!(v.data.thread_history[0].last(5), [10., 20., 81.]);
+            assert!(v.data.thread_history_full);
         });
     }
 

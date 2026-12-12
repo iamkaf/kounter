@@ -171,6 +171,7 @@ fn live_data(page: Page) -> zbus::Result<Data> {
                 last_collector: data.last_collector(),
                 last_seq: data.last_seq(),
                 last_tick: data.last_tick(),
+                thread_history_full: data.thread_history_full,
                 ..want.clone()
             };
             data.apply(client::fetch(proxy.clone(), want).await?);

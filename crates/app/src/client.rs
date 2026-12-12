@@ -457,8 +457,10 @@ pub struct Want {
     pub filter: String,
     /// The process to fetch details of.
     pub detail: Option<u32>,
-    /// Each hardware thread's history, for the CPU page.
+    /// The CPU page is showing each hardware thread's history.
     pub thread_history: bool,
+    /// Already loaded for the last sequence, so only refill it after a gap.
+    pub thread_history_full: bool,
     pub disks: bool,
     pub filesystems: bool,
     pub interfaces: bool,
@@ -597,7 +599,7 @@ async fn fetch_samples(
         None
     };
     let threads = proxy.per_thread_load().await?;
-    let thread_history = if want.thread_history {
+    let thread_history = if want.thread_history && (refetch || !want.thread_history_full) {
         Some(fetch_thread_history(proxy, threads.len()).await?)
     } else {
         None
@@ -627,7 +629,7 @@ async fn fetch_thread_history(
 /// as it is opened, between ticks. Apply with [`Data::apply_page`].
 pub async fn fetch_page(proxy: KounterProxy<'static>, want: Want) -> zbus::Result<Update> {
     let mut update = Update::default();
-    if want.thread_history {
+    if want.thread_history && !want.thread_history_full {
         let threads = proxy.per_thread_load().await?.len();
         update.thread_history = Some(fetch_thread_history(&proxy, threads).await?);
     }
@@ -771,7 +773,9 @@ impl Data {
             self.disk_write.replace(&h.disk_write);
             self.gpu.replace(&h.gpu);
             self.gpu_mem.replace(&h.gpu_mem);
-            // The threads' history is now older than the rest; fetch it again when shown.
+            // Never append this tick to threads from before the gap. The CPU
+            // page supplies fresh histories below, other pages start over.
+            self.thread_history.clear();
             self.thread_history_full = false;
         } else if new_tick {
             self.cpu.push(s.cpu);
@@ -922,14 +926,16 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "test-support")]
-    pub(crate) fn fetch_from_new_collector(mut want: Want) -> Update {
-        zbus::block_on(async {
-            let (_server, proxy) = collector(TickingCollector { seq: 121 }).await;
-            want.disks = false;
-            want.interfaces = false;
-            want.processes = Processes::None;
-            fetch(proxy, want).await.unwrap()
-        })
+    pub(crate) fn sample_collector() -> (zbus::Connection, KounterProxy<'static>) {
+        zbus::block_on(collector(TickingCollector { seq: 121 }))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn fetch_graphs(proxy: &KounterProxy<'static>, mut want: Want) -> Update {
+        want.disks = false;
+        want.interfaces = false;
+        want.processes = Processes::None;
+        zbus::block_on(fetch(proxy.clone(), want)).unwrap()
     }
 
     #[test]
@@ -1004,6 +1010,20 @@ pub(crate) mod tests {
             ..Update::default()
         });
         assert!(data.filesystems.is_empty());
+    }
+
+    #[test]
+    fn hidden_thread_graphs_drop_samples_before_a_gap() {
+        let mut data = Data::default();
+        let mut old = update(50, 27., None);
+        old.summary.tick_ms = 5000;
+        old.thread_history = Some(vec![vec![12., 27.]]);
+        data.apply(old);
+        let mut restored = update(75, 86., Some(vec![86.]));
+        restored.summary.tick_ms = 5000;
+        data.apply(restored);
+        assert_eq!(data.thread_history[0].last(12), [86.]);
+        assert!(!data.thread_history_full);
     }
 
     #[test]
