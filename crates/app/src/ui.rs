@@ -316,6 +316,7 @@ impl Kounter {
 
     fn want(&self, cx: &App) -> Want {
         let mut want = Want {
+            last_collector: self.data.last_collector(),
             last_seq: self.data.last_seq(),
             last_tick: self.data.last_tick(),
             // Cheap, and read on every page so each disk's and interface's graph is already
@@ -404,7 +405,13 @@ impl Kounter {
     fn apply(&mut self, update: client::Update, cx: &mut Context<Self>) {
         let was_running = self.data.status == Status::Running;
         let has_processes = update.has_processes();
-        self.data.apply(update);
+        let restarted = self.data.apply(update);
+        if restarted {
+            self.history = overview::HistoryView::default();
+            // Discard any pending replies from the previous collector.
+            self._page = None;
+            self._detail = None;
+        }
         if has_processes {
             if self.page == Page::Overview {
                 self.history.record(&self.data);
@@ -999,6 +1006,34 @@ mod tests {
     use super::describe;
     use crate::client::tests::error_reply;
     use std::io;
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn a_new_collector_cannot_inherit_graphs_or_recorded_rankings(cx: &mut gpui::TestAppContext) {
+        use super::{Data, Kounter, client::tests::fetch_from_new_collector};
+        cx.update(crate::init);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| Kounter::with_data(Data::default(), window, cx));
+        view.update(cx, |v, cx| {
+            // The old collector had a different workload, at the same sampling rate.
+            v.apply(fetch_from_new_collector(v.want(cx)), cx);
+            v.data.cpu = [25., 26.].into_iter().collect();
+            v.data.recent.push("temp", 70.);
+            v.data.summary.as_mut().unwrap().seq = 120;
+            v.history.record(&v.data);
+            v.data.summary.as_mut().unwrap().seq = 121;
+            v.pin_sample(1);
+            assert!(v.history.recording().is_some());
+
+            // Reconnect when the replacement also happens to be at 121.
+            v.apply(fetch_from_new_collector(v.want(cx)), cx);
+            assert_eq!(v.data.cpu.last(5), [10., 20., 81.]);
+            assert!(v.data.recent.single("temp").is_none());
+            assert!(v.history.frozen.is_none());
+            v.pin_sample(1);
+            assert!(v.history.recording().is_none());
+        });
+    }
 
     #[cfg(feature = "test-support")]
     #[gpui::test]

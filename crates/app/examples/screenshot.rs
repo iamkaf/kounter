@@ -168,6 +168,7 @@ fn live_data(page: Page) -> zbus::Result<Data> {
         for _ in 0..8 {
             futures_util::StreamExt::next(&mut ticks).await;
             let want = Want {
+                last_collector: data.last_collector(),
                 last_seq: data.last_seq(),
                 last_tick: data.last_tick(),
                 ..want.clone()
@@ -231,6 +232,7 @@ fn sample_data(page: Page) -> Data {
     let mut data = Data {
         status: Status::Running,
         summary: Some(Summary {
+            collector: None,
             seq: 4000,
             tick_ms: 1000,
             cpu: 23.4,

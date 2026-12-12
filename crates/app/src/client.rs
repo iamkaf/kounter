@@ -23,9 +23,17 @@ pub fn samples(seconds: u32, tick_ms: u32) -> usize {
         .max(1)
 }
 
+/// A unique name identifies its owner for the lifetime of one bus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectorId {
+    bus: zbus::OwnedGuid,
+    owner: Option<zbus::names::OwnedUniqueName>,
+}
+
 /// The latest `Summary()`, decoded. Values the collector didn't send are `None`.
 #[derive(Debug, Clone, Default)]
 pub struct Summary {
+    pub collector: Option<CollectorId>,
     pub seq: u64,
     pub tick_ms: u32,
     pub cpu: f64,
@@ -77,7 +85,18 @@ pub struct Gpu {
 }
 
 impl Summary {
-    fn from_map(m: &HashMap<String, OwnedVariant>) -> Self {
+    async fn read(proxy: &KounterProxy<'_>) -> zbus::Result<Self> {
+        // Use the sender of this very reply. Looking up the bus name separately
+        // could identify a different owner if the collector restarts in between.
+        let reply = proxy.inner().call_method("Summary", &()).await?;
+        let collector = CollectorId {
+            bus: proxy.inner().connection().server_guid().clone(),
+            owner: reply.header().sender().map(|name| name.to_owned().into()),
+        };
+        Ok(Self::from_map(&reply.body().deserialize()?, collector))
+    }
+
+    fn from_map(m: &HashMap<String, OwnedVariant>, collector: CollectorId) -> Self {
         let f64 = |k| m.get(k).and_then(|v| v.downcast_ref::<f64>().ok());
         let u64 = |k| m.get(k).and_then(|v| v.downcast_ref::<u64>().ok());
         let u32 = |k| m.get(k).and_then(|v| v.downcast_ref::<u32>().ok());
@@ -87,6 +106,7 @@ impl Summary {
                 .unwrap_or_default()
         };
         Self {
+            collector: Some(collector),
             seq: u64(summary::SEQ).unwrap_or(0),
             tick_ms: u32(summary::TICK_MS).unwrap_or(1000),
             cpu: f64(summary::CPU).unwrap_or(0.0),
@@ -426,6 +446,8 @@ impl Detail {
 /// What a view wants fetched on a tick.
 #[derive(Debug, Clone, Default)]
 pub struct Want {
+    /// Only samples from the same collector can extend the local history.
+    pub last_collector: Option<CollectorId>,
     /// The `seq` of the last summary applied, to spot a missed tick.
     pub last_seq: Option<u64>,
     /// The tick of the last summary applied: the history held is at that rate.
@@ -513,15 +535,18 @@ fn optional<T: Default>(reply: zbus::Result<T>) -> zbus::Result<T> {
 
 /// Ask the collector for what `want` needs. Runs off the main thread.
 pub async fn fetch(proxy: KounterProxy<'static>, want: Want) -> zbus::Result<Update> {
-    let mut summary = Summary::from_map(&proxy.summary().await?);
+    let mut summary = Summary::read(&proxy).await?;
     // Each history is a separate call. If a tick lands between them, retry
     // from its summary before fetching the page's lists. Bound retries so a
     // consistently slow collector goes through the feed's usual backoff.
     for _ in 0..3 {
         let mut update = fetch_samples(&proxy, &want, summary).await?;
         if update.history.is_some() || update.thread_history.is_some() {
-            let after = Summary::from_map(&proxy.summary().await?);
-            if after.seq != update.summary.seq || after.tick_ms != update.summary.tick_ms {
+            let after = Summary::read(&proxy).await?;
+            if after.collector != update.summary.collector
+                || after.seq != update.summary.seq
+                || after.tick_ms != update.summary.tick_ms
+            {
                 summary = after;
                 continue;
             }
@@ -539,12 +564,11 @@ async fn fetch_samples(
     want: &Want,
     summary: Summary,
 ) -> zbus::Result<Update> {
-    // A gap in `seq` (or a restarted collector counting from zero) means the local history
-    // has holes: take the collector's whole hour instead.
-    // So does a new tick: the local history is at the old rate.
-    let refetch = want
-        .last_seq
-        .is_none_or(|last| summary.seq != last + 1 && summary.seq != last)
+    // A new collector can reach the same sequence and tick rate while hidden.
+    let refetch = want.last_collector != summary.collector
+        || want
+            .last_seq
+            .is_none_or(|last| summary.seq != last + 1 && summary.seq != last)
         || want.last_tick != Some(summary.tick_ms);
     let history = if refetch {
         let secs = HISTORY_SECS;
@@ -669,6 +693,10 @@ impl Data {
         self.detail_pid = Some(pid);
     }
 
+    pub fn last_collector(&self) -> Option<CollectorId> {
+        self.summary.as_ref()?.collector.clone()
+    }
+
     pub fn last_seq(&self) -> Option<u64> {
         self.summary.as_ref().map(|s| s.seq)
     }
@@ -722,8 +750,16 @@ impl Data {
         self.thread_history_full = true;
     }
 
-    pub fn apply(&mut self, u: Update) {
+    /// Apply a tick, returning whether it superseded a different collector.
+    pub fn apply(&mut self, u: Update) -> bool {
         let s = &u.summary;
+        let restarted = self
+            .summary
+            .as_ref()
+            .is_some_and(|old| old.collector != s.collector);
+        if restarted {
+            *self = Self::default();
+        }
         let new_tick = self.last_seq() != Some(s.seq);
         if let Some(h) = &u.history {
             self.cpu.replace(&h.cpu);
@@ -801,6 +837,7 @@ impl Data {
         }
         self.status = Status::Running;
         self.summary = Some(u.summary);
+        restarted
     }
 }
 
@@ -875,11 +912,43 @@ pub(crate) mod tests {
             // Restore and then process the queued Tick for 121.
             for _ in 0..2 {
                 data.apply(fetch(proxy.clone(), want.clone()).await.unwrap());
+                want.last_collector = data.last_collector();
                 want.last_seq = data.last_seq();
                 want.last_tick = data.last_tick();
             }
             assert_eq!(data.cpu.last(5), [10., 20., 81.]);
             assert_eq!(data.mem.last(5), [10., 20., 81.]);
+        });
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn fetch_from_new_collector(mut want: Want) -> Update {
+        zbus::block_on(async {
+            let (_server, proxy) = collector(TickingCollector { seq: 121 }).await;
+            want.disks = false;
+            want.interfaces = false;
+            want.processes = Processes::None;
+            fetch(proxy, want).await.unwrap()
+        })
+    }
+
+    #[test]
+    fn even_consecutive_ticks_need_the_same_bus_owner() {
+        zbus::block_on(async {
+            let (_server, proxy) = collector(TickingCollector { seq: 121 }).await;
+            let mut want = Want {
+                last_collector: Summary::read(&proxy).await.unwrap().collector,
+                last_seq: Some(120),
+                last_tick: Some(250),
+                ..Want::default()
+            };
+            let next = fetch(proxy.clone(), want.clone()).await.unwrap();
+            assert!(next.history.is_none());
+
+            // Same bus, same tick rate, but the previous sender was different.
+            want.last_collector.as_mut().unwrap().owner = Some(":1.45".try_into().unwrap());
+            let restarted = fetch(proxy, want).await.unwrap();
+            assert!(restarted.history.is_some());
         });
     }
 
