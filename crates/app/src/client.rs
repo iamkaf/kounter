@@ -513,7 +513,32 @@ fn optional<T: Default>(reply: zbus::Result<T>) -> zbus::Result<T> {
 
 /// Ask the collector for what `want` needs. Runs off the main thread.
 pub async fn fetch(proxy: KounterProxy<'static>, want: Want) -> zbus::Result<Update> {
-    let summary = Summary::from_map(&proxy.summary().await?);
+    let mut summary = Summary::from_map(&proxy.summary().await?);
+    // Each history is a separate call. If a tick lands between them, retry
+    // from its summary before fetching the page's lists. Bound retries so a
+    // consistently slow collector goes through the feed's usual backoff.
+    for _ in 0..3 {
+        let mut update = fetch_samples(&proxy, &want, summary).await?;
+        if update.history.is_some() || update.thread_history.is_some() {
+            let after = Summary::from_map(&proxy.summary().await?);
+            if after.seq != update.summary.seq || after.tick_ms != update.summary.tick_ms {
+                summary = after;
+                continue;
+            }
+        }
+        page_extras(&proxy, &want, &mut update).await?;
+        return Ok(update);
+    }
+    Err(zbus::Error::Failure(
+        "history changed during every read".into(),
+    ))
+}
+
+async fn fetch_samples(
+    proxy: &KounterProxy<'static>,
+    want: &Want,
+    summary: Summary,
+) -> zbus::Result<Update> {
     // A gap in `seq` (or a restarted collector counting from zero) means the local history
     // has holes: take the collector's whole hour instead.
     // So does a new tick: the local history is at the old rate.
@@ -548,43 +573,49 @@ pub async fn fetch(proxy: KounterProxy<'static>, want: Want) -> zbus::Result<Upd
         None
     };
     let threads = proxy.per_thread_load().await?;
-    let mut update = Update {
+    let thread_history = if want.thread_history {
+        Some(fetch_thread_history(proxy, threads.len()).await?)
+    } else {
+        None
+    };
+    Ok(Update {
         summary,
         history,
+        threads,
+        thread_history,
         ..Update::default()
-    };
-    page_extras(&proxy, &want, threads.len(), &mut update).await?;
-    update.threads = threads;
-    Ok(update)
+    })
+}
+
+async fn fetch_thread_history(
+    proxy: &KounterProxy<'static>,
+    threads: usize,
+) -> zbus::Result<Vec<Vec<f64>>> {
+    let mut all = Vec::with_capacity(threads);
+    for i in 0..threads {
+        let name = format!("{}{i}", metric::CPU_THREAD_PREFIX);
+        all.push(proxy.history(&name, THREAD_HISTORY_SECS).await?);
+    }
+    Ok(all)
 }
 
 /// What a page shows besides the summary and the graphs' history: for showing a page as soon
 /// as it is opened, between ticks. Apply with [`Data::apply_page`].
 pub async fn fetch_page(proxy: KounterProxy<'static>, want: Want) -> zbus::Result<Update> {
-    let threads = if want.thread_history {
-        proxy.per_thread_load().await?.len()
-    } else {
-        0
-    };
     let mut update = Update::default();
-    page_extras(&proxy, &want, threads, &mut update).await?;
+    if want.thread_history {
+        let threads = proxy.per_thread_load().await?.len();
+        update.thread_history = Some(fetch_thread_history(&proxy, threads).await?);
+    }
+    page_extras(&proxy, &want, &mut update).await?;
     Ok(update)
 }
 
 async fn page_extras(
     proxy: &KounterProxy<'static>,
     want: &Want,
-    threads: usize,
     u: &mut Update,
 ) -> zbus::Result<()> {
-    if want.thread_history {
-        let mut all = Vec::with_capacity(threads);
-        for i in 0..threads {
-            let name = format!("{}{i}", metric::CPU_THREAD_PREFIX);
-            all.push(proxy.history(&name, THREAD_HISTORY_SECS).await?);
-        }
-        u.thread_history = Some(all);
-    }
     let list = match want.processes {
         Processes::None => None,
         Processes::Top(n, by) => Some(proxy.processes(by, &want.filter, n).await?),
@@ -776,6 +807,81 @@ impl Data {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    // Serve the real proxy in memory, without a session bus or a running collector.
+    async fn collector(
+        service: impl zbus::object_server::Interface,
+    ) -> (zbus::Connection, KounterProxy<'static>) {
+        use zbus::connection::{Builder, socket::Channel};
+        let (server, client) = Channel::pair();
+        let guid = zbus::Guid::generate();
+        let server = Builder::authenticated_socket(server, guid.clone())
+            .p2p()
+            .serve_at(kounter_proto::OBJECT_PATH, service)
+            .build()
+            .await
+            .unwrap();
+        let client = Builder::authenticated_socket(client, guid)
+            .p2p()
+            .build()
+            .await
+            .unwrap();
+        (server, KounterProxy::new(&client).await.unwrap())
+    }
+
+    struct TickingCollector {
+        seq: u64,
+    }
+
+    #[zbus::interface(name = "io.github.iamkaf.Kounter")]
+    impl TickingCollector {
+        fn summary(&self) -> HashMap<String, OwnedVariant> {
+            let value = if self.seq == 120 { 20u64 } else { 81 };
+            HashMap::from([
+                (summary::SEQ.into(), self.seq.into()),
+                (summary::TICK_MS.into(), 250u32.into()),
+                (summary::CPU.into(), (value as f64).into()),
+                (summary::MEM_USED.into(), value.into()),
+                (summary::MEM_TOTAL.into(), 100u64.into()),
+            ])
+        }
+
+        fn history(&mut self, metric: &str, _seconds: u32) -> Vec<f64> {
+            let mut values = vec![10., 20.];
+            if self.seq == 121 {
+                values.push(81.);
+            } else if metric == metric::CPU {
+                // The first CPU reply is from 120, all later reads are from 121.
+                self.seq = 121;
+            }
+            values
+        }
+
+        fn per_thread_load(&self) -> Vec<f64> {
+            vec![81.]
+        }
+    }
+
+    #[test]
+    fn restore_retries_history_that_spans_a_tick() {
+        zbus::block_on(async {
+            let (_server, proxy) = collector(TickingCollector { seq: 120 }).await;
+            let mut data = Data::default();
+            let mut want = Want {
+                last_seq: Some(50),
+                last_tick: Some(250),
+                ..Want::default()
+            };
+            // Restore and then process the queued Tick for 121.
+            for _ in 0..2 {
+                data.apply(fetch(proxy.clone(), want.clone()).await.unwrap());
+                want.last_seq = data.last_seq();
+                want.last_tick = data.last_tick();
+            }
+            assert_eq!(data.cpu.last(5), [10., 20., 81.]);
+            assert_eq!(data.mem.last(5), [10., 20., 81.]);
+        });
+    }
 
     fn update(seq: u64, cpu: f64, history: Option<Vec<f64>>) -> Update {
         Update {

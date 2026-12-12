@@ -21,6 +21,7 @@ zbus = "6.6.0"
 
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+zbus = { version = "6.6.0", features = ["p2p"] }
 
 [features]
 # GPUI's test platform and off-screen rendering, for `examples/screenshot.rs` and `tests/`.
