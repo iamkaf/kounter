@@ -495,17 +495,10 @@ impl Kounter {
             .h(px(30.))
             .flex_none()
             .children((0..=2).rev().map(|i| {
-                kit::label(if i == 0 {
-                    if paused { "End".into() } else { "Now".into() }
+                kit::label(if i == 0 && paused {
+                    "End".into()
                 } else {
-                    let t = i * step;
-                    if t.is_multiple_of(60) {
-                        format!("−{}m", t / 60)
-                    } else if t >= 60 {
-                        format!("−{}:{:02}", t / 60, t % 60)
-                    } else {
-                        format!("−{t}s")
-                    }
+                    format::ago(u64::from(i * step))
                 })
             }));
         div()

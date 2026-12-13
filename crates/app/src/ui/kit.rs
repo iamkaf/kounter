@@ -253,9 +253,24 @@ impl Line {
     }
 }
 
-/// Lines across `slots` samples on a shared scale, with the axis labelled in a gutter on the
-/// left so no label ever covers a line.
-pub fn chart(lines: Vec<Line>, slots: usize, scale: Scale, height: f32) -> Div {
+/// Lines across `slots` samples (the last `seconds`) on a shared scale, with the value axis
+/// labelled in a gutter on the left so no label ever covers a line, and the time below.
+/// Moving the pointer across it reads every line at that instant.
+#[allow(clippy::too_many_arguments)]
+pub fn chart(
+    id: &'static str,
+    lines: Vec<Line>,
+    slots: usize,
+    seconds: u32,
+    scale: Scale,
+    height: f32,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Div {
+    use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let slots = slots.max(2);
     let max = match scale {
         Scale::Percent => 100.0,
         Scale::Rate(floor) => graph::nice_max(
@@ -283,9 +298,10 @@ pub fn chart(lines: Vec<Line>, slots: usize, scale: Scale, height: f32) -> Div {
             .whitespace_nowrap()
             .child(text)
     };
+    let gutter = if scale == Scale::Percent { 46. } else { 72. };
     let axis = div()
         .relative()
-        .w(px(if scale == Scale::Percent { 46. } else { 72. }))
+        .w(px(gutter))
         .flex_none()
         .h_full()
         .text_size(px(11.))
@@ -294,12 +310,71 @@ pub fn chart(lines: Vec<Line>, slots: usize, scale: Scale, height: f32) -> Div {
         .child(at(tick(max)).top_0())
         .child(at(tick(max / 2.0)).top(relative(0.5)))
         .child(at(tick(0.0)).top(relative(1.0)));
-    let mut plot = div().relative().flex_1().min_w_0().h_full().child(
-        gpui::canvas(|_, _, _| (), |b, (), window, _| paint_grid(b, window))
+
+    // Where the pointer is across the plot, 0 (oldest) to 1 (now).
+    let hover = window.use_keyed_state(id, cx, |_, _| None::<f32>);
+    let at_frac = *hover.read(cx);
+    let bounds = Rc::new(Cell::new(gpui::Bounds::<gpui::Pixels>::default()));
+    let seen = bounds.clone();
+    let moved = hover.clone();
+    let mut plot = div()
+        .id(id)
+        .debug_selector(move || format!("chart {id}"))
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .cursor_crosshair()
+        .child(
+            gpui::canvas(
+                move |b, _, _| seen.set(b),
+                |b, (), window, _| paint_grid(b, window),
+            )
             .absolute()
             .inset_0()
             .size_full(),
-    );
+        )
+        .on_mouse_move(move |e: &gpui::MouseMoveEvent, _, cx| {
+            let b = bounds.get();
+            let frac = b.contains(&e.position).then(|| {
+                (f32::from(e.position.x - b.left()) / f32::from(b.size.width).max(1.)).clamp(0., 1.)
+            });
+            moved.update(cx, |h, cx| {
+                if *h != frac {
+                    *h = frac;
+                    cx.notify();
+                }
+            });
+        })
+        .on_hover(move |&inside, _, cx| {
+            if !inside {
+                hover.update(cx, |h, cx| {
+                    if h.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            }
+        });
+    // What the read-out says, before the lines move into their graphs.
+    let readout = at_frac.map(|frac| {
+        let offset = ((1. - frac) * (slots - 1) as f32).round() as usize;
+        let ago = offset as u64 * u64::from(seconds) / (slots as u64 - 1);
+        let values: Vec<(u32, String)> = lines
+            .iter()
+            .filter_map(|l| {
+                let v = *l.values.iter().rev().nth(offset)?;
+                Some((
+                    l.color,
+                    match scale {
+                        Scale::Percent => format!("{v:.0}%"),
+                        Scale::Rate(_) => format::rate(f64::from(v)),
+                    },
+                ))
+            })
+            .collect();
+        let x = (slots - 1 - offset) as f32 / (slots - 1) as f32;
+        (x, format::ago(ago), values)
+    });
     // The second lines first, so the main one is drawn over them.
     let (main, rest): (Vec<Line>, Vec<Line>) = lines.into_iter().partition(|l| l.fill);
     for line in rest.into_iter().chain(main) {
@@ -314,7 +389,66 @@ pub fn chart(lines: Vec<Line>, slots: usize, scale: Scale, height: f32) -> Div {
                 .child(g.render(line.values, slots)),
         );
     }
-    div().h(px(height)).flex().child(axis).child(plot)
+    if let Some((x, when, values)) = readout {
+        plot = plot
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(x))
+                    .w(px(1.))
+                    .bg(hsla(MUTED)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "chart readout".into())
+                    .absolute()
+                    .top(px(4.))
+                    .map(|d| {
+                        // On the side away from the pointer.
+                        if x > 0.5 {
+                            d.left(px(6.))
+                        } else {
+                            d.right(px(6.))
+                        }
+                    })
+                    .flex()
+                    .gap(px(10.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(CONTROL_RADIUS)
+                    .bg(hsla(SURFACE_2))
+                    .border_1()
+                    .border_color(hsla(LINE))
+                    .text_size(px(12.))
+                    .whitespace_nowrap()
+                    .child(div().text_color(hsla(MUTED)).child(when))
+                    .children(
+                        values
+                            .into_iter()
+                            .map(|(color, v)| div().text_color(hsla(color)).child(v)),
+                    ),
+            );
+    }
+    let times = div()
+        .flex()
+        .ml(px(gutter))
+        .justify_between()
+        .h(px(18.))
+        .items_end()
+        .text_size(px(11.))
+        .text_color(hsla(MUTED))
+        .children([
+            format::ago(u64::from(seconds)),
+            format::ago(u64::from(seconds / 2)),
+            format::ago(0),
+        ]);
+    div()
+        .flex()
+        .flex_col()
+        .child(div().h(px(height)).flex().child(axis).child(plot))
+        .child(times)
 }
 
 /// A small line for a reading that stays far from zero (a temperature, a fan): scaled to the

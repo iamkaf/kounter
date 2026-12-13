@@ -20,7 +20,11 @@ use kounter_proto::{InterfaceInfo, SensorInfo};
 const RECENT_SLOTS: usize = 120;
 
 impl Kounter {
-    pub(super) fn disks_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn disks_page(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let d = &self.data;
         let s = d.summary.as_ref();
         let slots = self.range_slots();
@@ -128,13 +132,17 @@ impl Kounter {
                             )),
                     ))
                     .child(kit::chart(
+                        "disks",
                         vec![
                             Line::main(ACCENT_DISK, d.disk_read.last(slots)),
                             Line::second(write_color, d.disk_write.last(slots)),
                         ],
                         slots,
+                        self.range.seconds(),
                         Scale::Rate(1_000_000.0),
                         180.,
+                        window,
+                        cx,
                     )),
             )
             .children(disks)
@@ -234,7 +242,7 @@ impl Kounter {
 
     pub(super) fn network_page(
         &self,
-        window: &gpui::Window,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let d = &self.data;
@@ -291,13 +299,17 @@ impl Kounter {
                             )),
                     ))
                     .child(kit::chart(
+                        "network",
                         vec![
                             Line::main(ACCENT_NETWORK, d.net_down.last(slots)),
                             Line::second(up_color, d.net_up.last(slots)),
                         ],
                         slots,
+                        self.range.seconds(),
                         Scale::Rate(100_000.0),
                         200.,
+                        window,
+                        cx,
                     )),
             )
             .when(!cards.is_empty(), |p| {

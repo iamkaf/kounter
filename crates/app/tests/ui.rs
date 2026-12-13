@@ -479,6 +479,32 @@ fn suspend_asks_first_and_is_not_offered_for_the_compositor(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn hardware_charts_read_out_where_the_pointer_is(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let data = Data {
+        status: Status::Running,
+        summary: Some(kounter::client::Summary {
+            tick_ms: 1000,
+            ..Default::default()
+        }),
+        mem: (0..60).map(|i| i as f32).collect(),
+        ..Default::default()
+    };
+    view.update(cx, |v, cx| v.set_data(data, cx));
+    choose(cx, "hardware menu", 1);
+    assert_eq!(cx.read(|cx| view.read(cx).page()), Page::Memory);
+    assert!(cx.debug_bounds("chart readout").is_none());
+    let chart = cx.debug_bounds("chart memory").unwrap();
+    cx.simulate_mouse_move(chart.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chart readout").is_some());
+    let outside = chart.origin - gpui::point(gpui::px(0.), gpui::px(40.));
+    cx.simulate_mouse_move(outside, None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chart readout").is_none());
+}
+
+#[gpui::test]
 fn compare_history_and_inspect_without_leaving_overview(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     let proc = process(33, 1, "editor", 11.);

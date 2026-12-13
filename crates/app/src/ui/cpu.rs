@@ -14,7 +14,7 @@ use gpui::{Context, Div, FontWeight, IntoElement, ParentElement, Styled, div, px
 impl Kounter {
     pub(super) fn cpu_page(
         &self,
-        window: &gpui::Window,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let d = &self.data;
@@ -64,10 +64,14 @@ impl Kounter {
                         ),
                     ))
                     .child(kit::chart(
+                        "cpu",
                         vec![Line::main(accent(), d.cpu.last(slots))],
                         slots,
+                        self.range.seconds(),
                         Scale::Percent,
                         156.,
+                        window,
+                        cx,
                     )),
             )
             .child(self.threads_card(window))
@@ -149,7 +153,11 @@ impl Kounter {
             .when(n == 0, |d| d.child(label("Waiting for the collector…")))
     }
 
-    pub(super) fn gpu_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn gpu_page(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let d = &self.data;
         let s = d.summary.as_ref();
         let slots = self.range_slots();
@@ -216,13 +224,17 @@ impl Kounter {
                             )),
                     ))
                     .child(kit::chart(
+                        "gpu",
                         vec![
                             Line::main(ACCENT_GPU, d.gpu.last(slots)),
                             Line::second(vram_color, d.gpu_mem.last(slots)),
                         ],
                         slots,
+                        self.range.seconds(),
                         Scale::Percent,
                         200.,
+                        window,
+                        cx,
                     )),
             )
             .when_some(vram, |p, (used, total)| {

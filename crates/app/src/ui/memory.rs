@@ -8,7 +8,11 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{Context, Div, FontWeight, IntoElement, ParentElement, Styled, div, px};
 
 impl Kounter {
-    pub(super) fn memory_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn memory_page(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let d = &self.data;
         let s = d.summary.as_ref();
         let slots = self.range_slots();
@@ -60,13 +64,17 @@ impl Kounter {
                             }),
                     ))
                     .child(kit::chart(
+                        "memory",
                         vec![
                             Line::main(ACCENT_MEMORY, d.mem.last(slots)),
                             Line::second(swap_color, d.swap.last(slots)),
                         ],
                         slots,
+                        self.range.seconds(),
                         Scale::Percent,
                         200.,
+                        window,
+                        cx,
                     )),
             )
     }

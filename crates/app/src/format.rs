@@ -40,6 +40,19 @@ pub fn rate_parts(bytes_per_sec: f64) -> (String, &'static str) {
     (value, UNITS[unit])
 }
 
+/// How long ago, for a time axis: `Now`, `−30s`, `−1:30`, `−5m`.
+pub fn ago(secs: u64) -> String {
+    if secs == 0 {
+        "Now".to_owned()
+    } else if secs.is_multiple_of(60) {
+        format!("−{}m", secs / 60)
+    } else if secs >= 60 {
+        format!("−{}:{:02}", secs / 60, secs % 60)
+    } else {
+        format!("−{secs}s")
+    }
+}
+
 /// A percentage for a table cell: one decimal.
 pub fn percent(p: f64) -> String {
     format!("{p:.1}%")
