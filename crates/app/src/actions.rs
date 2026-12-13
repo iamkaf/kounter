@@ -95,6 +95,28 @@ pub fn describe(e: &io::Error) -> String {
     }
 }
 
+/// The highest priority (lowest nice value) this user may give a process now at `current`.
+/// Without privileges, Linux lets a process go no lower than `RLIMIT_NICE` allows (usually
+/// not at all) and never below where it already is, if that is lower.
+pub fn nice_floor(current: i32) -> i32 {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return -20;
+    }
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is valid to write to.
+    let allowed = if unsafe { libc::getrlimit(libc::RLIMIT_NICE, &mut lim) } == 0 {
+        // RLIMIT_NICE n allows nice values down to 20 − n.
+        20 - i32::try_from(lim.rlim_cur.min(40)).unwrap_or(0)
+    } else {
+        20
+    };
+    allowed.min(current)
+}
+
 /// The priorities offered, from highest to lowest.
 pub const PRIORITIES: [(&str, i32); 5] = [
     ("Very high", -10),
@@ -143,7 +165,10 @@ mod tests {
         assert_eq!(nice(), lower);
         if let Err(e) = set_nice(&[pid], lower - 5) {
             assert!(describe(&e).contains("administrator"), "{e}");
+            // What failed isn't offered.
+            assert!(nice_floor(lower) > lower - 5);
         }
+        assert!(nice_floor(lower) <= lower);
         let _ = child.kill();
         let _ = child.wait();
     }

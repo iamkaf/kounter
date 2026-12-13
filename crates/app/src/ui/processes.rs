@@ -1201,12 +1201,18 @@ impl Kounter {
                     d.tids.clone()
                 };
                 let current = d.nice;
+                let floor = actions::nice_floor(current);
+                let offered = PRIORITIES.iter().filter(|&&(_, nice)| nice >= floor);
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(label("Priority (nice value)"))
-                    .child(row.children(PRIORITIES.iter().map(|&(name, nice)| {
+                    .child(label(if floor > PRIORITIES[0].1 {
+                        "Priority (nice value). Raising it needs administrator rights."
+                    } else {
+                        "Priority (nice value)"
+                    }))
+                    .child(row.children(offered.map(|&(name, nice)| {
                         let tids = tids.clone();
                         button(format!("nice {nice}"), format!("{name} ({nice})"))
                             .when(nice == current, |b| {
