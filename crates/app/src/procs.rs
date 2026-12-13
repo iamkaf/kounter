@@ -109,13 +109,52 @@ pub struct Options {
 }
 
 /// One line of the table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Row {
     pub pid: u32,
     pub depth: u16,
     /// Children shown under it when expanded.
     pub children: u32,
     pub expanded: bool,
+    /// In the apps view, an app's row: what all its processes use together.
+    pub total: Option<Total>,
+}
+
+/// What several processes use together.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Total {
+    pub cpu: f64,
+    pub memory: u64,
+    /// Negative when none of them has the GPU open.
+    pub gpu: f64,
+    /// Negative when none of them could be read.
+    pub disk: f64,
+    pub threads: u32,
+}
+
+impl Total {
+    /// One process's own.
+    pub fn of(p: &ProcessInfo) -> Self {
+        Self {
+            cpu: p.cpu,
+            memory: p.memory,
+            gpu: p.gpu,
+            disk: p.disk,
+            threads: p.threads,
+        }
+    }
+
+    fn add(&mut self, p: &ProcessInfo) {
+        self.cpu += p.cpu;
+        self.memory += p.memory;
+        if p.gpu >= 0.0 {
+            self.gpu = self.gpu.max(0.0) + p.gpu;
+        }
+        if p.disk >= 0.0 {
+            self.disk = self.disk.max(0.0) + p.disk;
+        }
+        self.threads += p.threads;
+    }
 }
 
 /// A service manager (`systemd`, the system's and each user's): everything descends from one,
@@ -153,6 +192,7 @@ pub fn rows(procs: &[ProcessInfo], opts: &Options) -> Vec<Row> {
                 depth: 0,
                 children: 0,
                 expanded: false,
+                total: None,
             })
             .collect();
     }
@@ -170,6 +210,23 @@ pub fn rows(procs: &[ProcessInfo], opts: &Options) -> Vec<Row> {
     };
     let mut parent: HashMap<u32, Option<u32>> =
         shown.iter().map(|p| (p.pid, parent_of(p))).collect();
+    // In the apps view, one row per app: an app's other top processes (started apart, or
+    // left behind by a parent that exited) go under its oldest.
+    if opts.view == View::Apps {
+        let mut leaders: HashMap<&str, u32> = HashMap::new();
+        for p in &shown {
+            if parent[&p.pid].is_none() {
+                let leader = leaders.entry(&p.app).or_insert(p.pid);
+                *leader = (*leader).min(p.pid);
+            }
+        }
+        for p in &shown {
+            let leader = leaders[&*p.app];
+            if parent[&p.pid].is_none() && leader != p.pid {
+                parent.insert(p.pid, Some(leader));
+            }
+        }
+    }
     // A PID reused mid-scan can make a loop with no way up to a root; cut it, so its
     // processes still show.
     for p in &shown {
@@ -242,11 +299,30 @@ pub fn rows(procs: &[ProcessInfo], opts: &Options) -> Vec<Row> {
         }
         let kids = children.get(&pid).map_or(&[][..], |v| v);
         let expanded = !kids.is_empty() && (opts.expand_all || opts.expanded.contains(&pid));
+        let total = (opts.view == View::Apps && depth == 0).then(|| {
+            let mut total = Total {
+                gpu: -1.0,
+                disk: -1.0,
+                ..Total::default()
+            };
+            let mut todo = vec![pid];
+            let mut counted = HashSet::new();
+            while let Some(at) = todo.pop() {
+                if counted.insert(at)
+                    && let Some(p) = by_pid.get(&at)
+                {
+                    total.add(p);
+                    todo.extend(children.get(&at).map_or(&[][..], |v| v));
+                }
+            }
+            total
+        });
         out.push(Row {
             pid,
             depth,
             children: kids.len() as u32,
             expanded,
+            total,
         });
         if expanded {
             stack.extend(kids.iter().rev().map(|&c| (c, depth + 1)));
@@ -358,6 +434,31 @@ mod tests {
         o.expand_all = true;
         let rows = rows(&procs, &o);
         assert_eq!(pids(&rows), vec![30, 31, 32, 20]);
+        let total = rows[0].total.unwrap();
+        assert!((total.cpu - 4.2).abs() < 1e-9);
+        assert_eq!(total.memory, 30 + 31 + 32);
+        assert_eq!(total.gpu, -1.0);
+        assert!(rows[1].total.is_none());
+    }
+
+    #[test]
+    fn apps_view_has_one_row_per_app() {
+        // Two Konsole windows started apart, and a helper whose parent exited.
+        let mut procs = machine();
+        procs.push(p(40, 10, "konsole", 1.0));
+        procs.push(p(41, 10, "konsole", 2.0));
+        procs.push(p(42, 999, "kio-worker", 0.5));
+        for p in procs.iter_mut().filter(|p| p.pid >= 40) {
+            p.app = "org.kde.konsole".into();
+        }
+        procs[41 - 40 + 8].gpu = 3.0;
+        let rows = rows(&procs, &opts(View::Apps));
+        assert_eq!(pids(&rows), vec![40]);
+        assert_eq!(rows[0].children, 2);
+        let total = rows[0].total.unwrap();
+        assert!((total.cpu - 3.5).abs() < 1e-9);
+        assert_eq!(total.gpu, 3.0);
+        assert_eq!(total.threads, 3);
     }
 
     #[test]

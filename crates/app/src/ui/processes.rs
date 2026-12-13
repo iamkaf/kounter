@@ -6,7 +6,7 @@ use crate::actions::{self, PRIORITIES, Signal};
 use crate::client::Detail;
 use crate::format;
 use crate::graph::Graph;
-use crate::procs::{self, Column as Col, Options, Row, Sort, View};
+use crate::procs::{self, Column as Col, Options, Row, Sort, Total, View};
 use crate::theme::*;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -107,16 +107,6 @@ impl ProcessTable {
                 }
             }
         }
-        self.peaks = [10., 1., 10., 1e6];
-        for p in &list {
-            for (peak, value) in self
-                .peaks
-                .iter_mut()
-                .zip([p.cpu, p.memory as f64, p.gpu, p.disk])
-            {
-                *peak = peak.max(value);
-            }
-        }
         self.by_pid = by_pid;
         self.exited = exited;
         self.list = list;
@@ -128,6 +118,19 @@ impl ProcessTable {
 
     pub fn relayout(&mut self) {
         self.rows = procs::rows(&self.list, &self.opts);
+        // The bars' full width: the largest of what the rows show (an app's total, in the
+        // apps view).
+        self.peaks = [10., 1., 10., 1e6];
+        let totals = self.rows.iter().filter_map(|r| r.total);
+        for t in self.list.iter().map(Total::of).chain(totals) {
+            for (peak, value) in self
+                .peaks
+                .iter_mut()
+                .zip([t.cpu, t.memory as f64, t.gpu, t.disk])
+            {
+                *peak = peak.max(value);
+            }
+        }
     }
 
     pub fn set_hold(&mut self, hold: bool) {
@@ -165,6 +168,12 @@ impl ProcessTable {
     fn info(&self, row_ix: usize) -> Option<(&Row, &ProcessInfo)> {
         let row = self.rows.get(row_ix)?;
         Some((row, self.process(row.pid)?))
+    }
+
+    /// What a row's numbers say: an app's total, or the process's own.
+    fn usage(&self, row_ix: usize) -> Option<(&Row, &ProcessInfo, Total)> {
+        let (row, p) = self.info(row_ix)?;
+        Some((row, p, row.total.unwrap_or_else(|| Total::of(p))))
     }
 }
 
@@ -313,7 +322,7 @@ impl TableDelegate for ProcessTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let Some((&row, p)) = self.info(row_ix) else {
+        let Some((&row, p, t)) = self.usage(row_ix) else {
             return div().into_any_element();
         };
         let exited = p.state == b'X';
@@ -400,26 +409,26 @@ impl TableDelegate for ProcessTable {
                 .into_any_element(),
             c @ (Col::Cpu | Col::Memory | Col::Gpu | Col::Disk) => {
                 let (index, value, color, text) = match c {
-                    Col::Cpu => (0, p.cpu, accent(), format::percent(p.cpu)),
-                    Col::Memory => (1, p.memory as f64, ACCENT_MEMORY, format::bytes(p.memory)),
+                    Col::Cpu => (0, t.cpu, accent(), format::percent(t.cpu)),
+                    Col::Memory => (1, t.memory as f64, ACCENT_MEMORY, format::bytes(t.memory)),
                     Col::Gpu => (
                         2,
-                        p.gpu,
+                        t.gpu,
                         ACCENT_GPU,
-                        if p.gpu < 0. {
+                        if t.gpu < 0. {
                             DASH.to_owned()
                         } else {
-                            format!("{:.0}%", p.gpu)
+                            format!("{:.0}%", t.gpu)
                         },
                     ),
                     Col::Disk => (
                         3,
-                        p.disk,
+                        t.disk,
                         ACCENT_DISK,
-                        if p.disk <= 0. {
+                        if t.disk <= 0. {
                             DASH.to_owned()
                         } else {
-                            format::rate(p.disk)
+                            format::rate(t.disk)
                         },
                     ),
                     _ => unreachable!(),
@@ -439,24 +448,24 @@ impl TableDelegate for ProcessTable {
             }
             Col::Threads => number(cell)
                 .text_color(hsla(MUTED))
-                .child(p.threads.to_string())
+                .child(t.threads.to_string())
                 .into_any_element(),
         }
     }
 
     fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {
-        let Some((_, p)) = self.info(row_ix) else {
+        let Some((_, p, t)) = self.usage(row_ix) else {
             return String::new();
         };
         match self.columns[col_ix] {
             Col::Name => p.name.clone(),
             Col::Pid => p.pid.to_string(),
-            Col::Cpu => format::percent(p.cpu),
-            Col::Memory => format::bytes(p.memory),
-            Col::Gpu if p.gpu < 0.0 => String::new(),
-            Col::Gpu => format!("{:.0}%", p.gpu),
-            Col::Disk => format::rate(p.disk),
-            Col::Threads => p.threads.to_string(),
+            Col::Cpu => format::percent(t.cpu),
+            Col::Memory => format::bytes(t.memory),
+            Col::Gpu if t.gpu < 0.0 => String::new(),
+            Col::Gpu => format!("{:.0}%", t.gpu),
+            Col::Disk => format::rate(t.disk),
+            Col::Threads => t.threads.to_string(),
         }
     }
 
