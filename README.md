@@ -177,7 +177,8 @@ Settings are in `~/.config/kounter/`. The fastest your network has gone is in
 The collector samples on a timer and keeps an hour of history. It reads processes only while
 something is showing them. The app stops asking while it's minimized.
 
-GPU readings currently require an NVIDIA GPU. Kounter runs without root.
+GPU readings currently require an NVIDIA GPU. Kounter runs without root. What is still
+missing is in [docs/roadmap.md](docs/roadmap.md).
 
 ## Contributing
 
