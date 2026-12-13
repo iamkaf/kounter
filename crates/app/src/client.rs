@@ -293,50 +293,62 @@ pub struct Data {
 }
 
 /// Short histories of things the collector doesn't keep histories of, by name. Only
-/// consecutive ticks are kept together: after a gap they start over.
+/// readings from consecutive ticks are kept together: one that missed a tick (the page
+/// wasn't shown, or a fetch failed) starts over.
 #[derive(Debug, Clone, Default)]
 pub struct Recent {
-    last_seq: Option<u64>,
-    pairs: HashMap<String, (Series, Series)>,
-    singles: HashMap<String, Series>,
+    seq: Option<u64>,
+    pairs: HashMap<String, (u64, Series, Series)>,
+    singles: HashMap<String, (u64, Series)>,
 }
 
 /// How many readings [`Recent`] keeps of each.
 pub const RECENT_LEN: usize = 240;
 
 impl Recent {
-    /// Start a tick's readings; forgets everything after a gap.
+    /// Start a tick's readings. False if this tick's were already taken.
     pub fn begin(&mut self, seq: u64) -> bool {
-        if self.last_seq == Some(seq) {
+        if self.seq == Some(seq) {
             return false;
         }
-        if self.last_seq.is_none_or(|last| last + 1 != seq) {
-            self.pairs.clear();
-            self.singles.clear();
-        }
-        self.last_seq = Some(seq);
+        self.seq = Some(seq);
         true
     }
 
+    /// Whether a series last pushed at `last` can take this tick's reading.
+    fn follows(&self, last: u64) -> bool {
+        self.seq.is_some_and(|seq| last.checked_add(1) == Some(seq))
+    }
+
     pub fn push_pair(&mut self, key: &str, a: f64, b: f64) {
-        let (x, y) = self.pairs.entry(key.to_owned()).or_default();
-        x.push_capped(a, RECENT_LEN);
-        y.push_capped(b, RECENT_LEN);
+        let seq = self.seq.unwrap_or(0);
+        let follows = self.pairs.get(key).is_some_and(|e| self.follows(e.0));
+        let e = self.pairs.entry(key.to_owned()).or_default();
+        if !follows {
+            *e = Default::default();
+        }
+        e.0 = seq;
+        e.1.push_capped(a, RECENT_LEN);
+        e.2.push_capped(b, RECENT_LEN);
     }
 
     pub fn push(&mut self, key: &str, v: f64) {
-        self.singles
-            .entry(key.to_owned())
-            .or_default()
-            .push_capped(v, RECENT_LEN);
+        let seq = self.seq.unwrap_or(0);
+        let follows = self.singles.get(key).is_some_and(|e| self.follows(e.0));
+        let e = self.singles.entry(key.to_owned()).or_default();
+        if !follows {
+            *e = Default::default();
+        }
+        e.0 = seq;
+        e.1.push_capped(v, RECENT_LEN);
     }
 
-    pub fn pair(&self, key: &str) -> Option<&(Series, Series)> {
-        self.pairs.get(key)
+    pub fn pair(&self, key: &str) -> Option<(&Series, &Series)> {
+        self.pairs.get(key).map(|(_, a, b)| (a, b))
     }
 
     pub fn single(&self, key: &str) -> Option<&Series> {
-        self.singles.get(key)
+        self.singles.get(key).map(|(_, s)| s)
     }
 }
 
@@ -533,6 +545,16 @@ fn optional<T: Default>(reply: zbus::Result<T>) -> zbus::Result<T> {
             Ok(T::default())
         }
         other => other,
+    }
+}
+
+/// A list the collector reads from hardware when asked. When that read is stuck (a mount
+/// that doesn't answer), the collector gives up after a few seconds: keep the last list
+/// rather than fail the whole update.
+fn from_hardware<T: Default>(reply: zbus::Result<T>) -> zbus::Result<Option<T>> {
+    match reply {
+        Err(zbus::Error::FDO(e)) if matches!(*e, fdo::Error::Failed(_)) => Ok(None),
+        other => optional(other).map(Some),
     }
 }
 
