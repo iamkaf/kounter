@@ -11,8 +11,8 @@ mod ranking;
 
 use crate::client::{self, Data, Processes, Status, Want};
 use crate::theme::*;
-use futures_util::StreamExt as _;
 use futures_util::future::{Either, select};
+use futures_util::{FutureExt as _, StreamExt as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Div, Entity, FocusHandle, Focusable as _,
@@ -632,14 +632,28 @@ async fn feed(this: &WeakEntity<Kounter>, cx: &mut AsyncApp) -> zbus::Result<()>
         if applied.is_err() {
             return Ok(());
         }
+        // Ticks that came during a slow fetch are one fetch's worth, not one each: drop them
+        // all and fetch again now, or the view falls further behind with every slow fetch.
+        let mut missed = false;
+        while let Some(tick) = ticks.next().now_or_never() {
+            if tick.is_none() {
+                return Err(stopped());
+            }
+            missed = true;
+        }
+        if missed {
+            continue;
+        }
         // Wait for the next tick. If none comes, ask anyway: that finds a collector that died.
         let timeout = cx.background_executor().timer(TICK_TIMEOUT);
         if let Either::Left((None, _)) = select(ticks.next(), timeout).await {
-            return Err(zbus::Error::Failure(
-                "the collector stopped sending ticks".into(),
-            ));
+            return Err(stopped());
         }
     }
+}
+
+fn stopped() -> zbus::Error {
+    zbus::Error::Failure("the collector stopped sending ticks".into())
 }
 
 fn describe(e: &zbus::Error) -> String {
