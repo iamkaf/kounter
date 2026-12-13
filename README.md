@@ -105,8 +105,11 @@ sudo dnf install ./kounter-*.fc44.x86_64.rpm
 
 ### Other distributions
 
-The release archive has the binaries (built on Fedora 44) and an install script that puts
-everything in `~/.local`:
+The release archive has the binaries and an install script that puts everything in
+`~/.local`. The binaries are the RPM's, built on Ubuntu 24.04, so they need glibc 2.39 or
+newer: Debian 13, Ubuntu 24.04 and anything since. Besides Plasma 6, they use `libxcb`,
+`libxkbcommon`, `libxkbcommon-x11`, the Vulkan loader and fontconfig, which a desktop
+usually has.
 
 ```sh
 tar xf kounter-*-x86_64-linux.tar.gz

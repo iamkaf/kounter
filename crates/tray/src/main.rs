@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use zbus::OwnedVariant;
 
-const USAGE: &str = "usage: kounter-tray [--only cpu,memory,gpu]
+const USAGE: &str = "usage: kounter-tray [--only cpu,memory,gpu] [--version]
 
 Shows CPU, memory and GPU load as tray icons. Needs the Kounter collector on the session bus.";
 
@@ -150,6 +150,10 @@ fn parse_args() -> Result<Vec<Kind>, String> {
                     .collect::<Result<_, _>>()?;
             }
             "-h" | "--help" => return Err(String::new()),
+            "-V" | "--version" => {
+                println!("kounter-tray {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }

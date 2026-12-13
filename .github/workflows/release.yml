@@ -10,47 +10,134 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
 
 jobs:
-  release:
+  # One set of binaries for every asset. Built on Ubuntu 24.04 so they need glibc 2.39 at
+  # most and run on Debian 13, Ubuntu 24.04 and anything newer, Fedora included.
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libfontconfig-dev libfreetype-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - name: Build
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo build --release --locked -p kounter -p kounter-collector -p kounter-tray
+      - name: Check the glibc they need
+        run: |
+          mkdir bin
+          cp target/release/kounter target/release/kounter-collector target/release/kounter-tray bin/
+          packaging/glibc-check.sh 2.39 bin/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin
+          path: bin/
+
+  package:
+    needs: build
     runs-on: ubuntu-24.04
     container: fedora:44
-    timeout-minutes: 60
-    env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    timeout-minutes: 30
     steps:
       - name: Build tools
         run: |
           dnf -y install git rpm-build rpmdevtools cargo 'rust >= 1.100' gcc \
             'pkgconfig(xcb)' 'pkgconfig(xkbcommon-x11)' 'pkgconfig(wayland-client)' \
             'pkgconfig(fontconfig)' 'pkgconfig(freetype2)' systemd-rpm-macros \
-            desktop-file-utils gh cpio
+            desktop-file-utils cpio
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
-      - name: Build the RPM
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin
+          path: bin
+      - name: Build the RPMs
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          chmod 755 bin/*
           version=${TAG#v}
           grep -q "^Version: *$version$" packaging/kounter.spec \
             || { echo "::error::packaging/kounter.spec is not at $version"; exit 1; }
           rpmdev-setuptree
           git archive --prefix="kounter-$version/" -o ~/rpmbuild/SOURCES/kounter-$version.tar.gz HEAD
-          rpmbuild -ba packaging/kounter.spec
+          # The source RPM builds from source; the binary RPM packages the binaries above.
+          rpmbuild -bs packaging/kounter.spec
+          rpmbuild -bb --define "kounter_bin $PWD/bin" packaging/kounter.spec
       - name: Archive for other distributions
         run: |
           version=${TAG#v}
           name=kounter-$version-x86_64-linux
-          # rpmbuild removes its build directory; take the binaries from the package.
-          mkdir -p rpm-root "$name/bin"
-          rpm2cpio ~/rpmbuild/RPMS/x86_64/kounter-[0-9]*.rpm | (cd rpm-root && cpio -idm --quiet)
-          cp rpm-root/usr/bin/kounter rpm-root/usr/bin/kounter-collector rpm-root/usr/bin/kounter-tray "$name/bin/"
-          cp -r packaging plasmoid README.md LICENSE-MIT LICENSE-APACHE "$name/"
-          tar czf "$name.tar.gz" "$name"
+          mkdir -p "$name" dist rpm-root
+          cp -r bin packaging plasmoid README.md LICENSE-MIT LICENSE-APACHE "$name/"
+          tar czf "dist/$name.tar.gz" "$name"
+          cp ~/rpmbuild/RPMS/*/kounter-[0-9]*.rpm ~/rpmbuild/SRPMS/kounter-*.src.rpm dist/
+          # The RPM and the archive must carry the same binaries.
+          rpm2cpio dist/kounter-[0-9]*.x86_64.rpm | (cd rpm-root && cpio -idm --quiet)
+          for b in kounter kounter-collector kounter-tray; do
+            cmp "rpm-root/usr/bin/$b" "$name/bin/$b"
+          done
+          (cd dist && sha256sum * > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+  # Run the archive where Fedora's own build would not start.
+  older-glibc:
+    needs: package
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        image: ["debian:13", "ubuntu:24.04"]
+    container: ${{ matrix.image }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Install and start
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libxcb1 libxkbcommon0 libxkbcommon-x11-0
+          tar xf dist/kounter-*-x86_64-linux.tar.gz
+          cd kounter-*-x86_64-linux
+          if ldd bin/* | grep 'not found'; then exit 1; fi
+          for b in kounter kounter-collector kounter-tray; do "bin/$b" --version; done
+          bin/kounter-collector --dump > /dev/null
+          HOME=$(mktemp -d) packaging/install.sh
+
+  publish:
+    needs: [package, older-glibc]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Kounter ${TAG#v}" --generate-notes \
-            ~/rpmbuild/RPMS/*/kounter-[0-9]*.rpm ~/rpmbuild/SRPMS/kounter-*.src.rpm kounter-*-x86_64-linux.tar.gz
+          (cd dist && sha256sum -c SHA256SUMS)
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Kounter ${TAG#v}" --generate-notes dist/*

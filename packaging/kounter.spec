@@ -11,6 +11,10 @@
 # file's time to the changelog date, so two releases on one day would look the same to that
 # cache and an upgrade would keep running the old panel widget.
 %global clamp_mtime_to_source_date_epoch 0
+%if %{defined kounter_bin}
+# Binaries passed in (see %%build) go in exactly as they are, already stripped.
+%global __strip /bin/true
+%endif
 
 Name:           kounter
 Version:        0.6.2
@@ -51,11 +55,16 @@ icons all read from it, so the system is read once however many views are open.
 %autosetup -n %{name}-%{version}
 
 %build
+# The release workflow builds the binaries once, on an older glibc, and passes them in with
+# --define "kounter_bin DIR", so the RPM and the archive for other distributions carry the
+# same ones. Without it, build them here.
+%if %{undefined kounter_bin}
 export CARGO_HOME=%{_builddir}/cargo-home
 cargo build --release --locked -p kounter -p kounter-collector -p kounter-tray
+%endif
 
 %install
-PREFIX=%{_prefix} DESTDIR=%{buildroot} sh packaging/install.sh --system
+%{?kounter_bin:KOUNTER_BIN=%{kounter_bin}} PREFIX=%{_prefix} DESTDIR=%{buildroot} sh packaging/install.sh --system
 # install.sh puts user units under $PREFIX/lib; on Fedora that is %%{_userunitdir}.
 if [ "%{_prefix}/lib/systemd/user" != "%{_userunitdir}" ]; then
     mkdir -p %{buildroot}%{_userunitdir}
