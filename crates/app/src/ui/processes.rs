@@ -499,14 +499,27 @@ pub enum Pane {
     Buttons,
     ConfirmEnd,
     ConfirmKill,
+    ConfirmSuspend,
     Priority,
+}
+
+/// Processes that Kounter doesn't offer to suspend: itself and its collector (it couldn't
+/// show the button to resume them), and the compositor (the desktop would freeze with it).
+fn suspendable(d: &Detail) -> bool {
+    d.pid != std::process::id()
+        && !matches!(
+            d.name.as_str(),
+            "kounter" | "kounter-collector" | "kwin_wayland" | "kwin_wayland_wrapper" | "kwin_x11"
+                | "Xwayland"
+        )
 }
 
 pub(super) enum Pending {
     Priority,
-    End {
+    Signal {
         target: (u32, u64),
-        kill: bool,
+        /// End, Kill or Suspend: the ones that ask first.
+        signal: Signal,
         // Open once, when asking. Even if the process exits between ticks,
         // confirming must never open a new handle for the same PID.
         handle: std::io::Result<actions::Handle>,
@@ -1105,18 +1118,18 @@ impl Kounter {
             Pane::Buttons => {
                 let lingering = self.lingering(d);
                 let stopped = d.stopped();
-                row.child(
-                    button("suspend", if stopped { "Resume" } else { "Suspend" }).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            let signal = if stopped {
-                                Signal::Resume
-                            } else {
-                                Signal::Suspend
-                            };
-                            this.act(pid, |pid| actions::signal(pid, signal), cx);
-                        }),
-                    ),
-                )
+                row.when(stopped, |r| {
+                    r.child(button("resume", "Resume").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.act(pid, |pid| actions::signal(pid, Signal::Resume), cx);
+                        },
+                    )))
+                })
+                .when(!stopped && suspendable(d), |r| {
+                    r.child(button("suspend", "Suspend").on_click(cx.listener(
+                        |this, _, _, cx| this.ask(Signal::Suspend, cx),
+                    )))
+                })
                 .child(
                     button("priority", "Priority…").on_click(cx.listener(|this, _, _, cx| {
                         this.processes.pending = Some(Pending::Priority);
@@ -1126,28 +1139,35 @@ impl Kounter {
                 .child(div().flex_1())
                 .child(if lingering {
                     danger("force-quit", "Force quit")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.ask_end(true, cx);
-                        }))
+                        .on_click(cx.listener(|this, _, _, cx| this.ask(Signal::Kill, cx)))
                         .into_any_element()
                 } else {
                     danger("end", "End process")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.ask_end(false, cx);
-                        }))
+                        .on_click(cx.listener(|this, _, _, cx| this.ask(Signal::End, cx)))
                         .into_any_element()
                 })
                 .into_any_element()
             }
-            Pane::ConfirmEnd | Pane::ConfirmKill => {
-                let kill = self.pane() == Pane::ConfirmKill;
-                let question = if kill {
-                    format!(
-                        "Force {} to quit? It gets no chance to save anything.",
-                        d.name
-                    )
-                } else {
-                    format!("End {}? Unsaved work in it may be lost.", d.name)
+            pane @ (Pane::ConfirmEnd | Pane::ConfirmKill | Pane::ConfirmSuspend) => {
+                let (question, action) = match pane {
+                    Pane::ConfirmKill => (
+                        format!(
+                            "Force {} to quit? It gets no chance to save anything.",
+                            d.name
+                        ),
+                        "Force quit",
+                    ),
+                    Pane::ConfirmSuspend => (
+                        format!(
+                            "Suspend {}? It stops responding until you resume it here.",
+                            d.name
+                        ),
+                        "Suspend",
+                    ),
+                    _ => (
+                        format!("End {}? Unsaved work in it may be lost.", d.name),
+                        "End process",
+                    ),
                 };
                 div()
                     .flex()
@@ -1168,7 +1188,7 @@ impl Kounter {
                                 },
                             )))
                             .child(
-                                danger("confirm", if kill { "Force quit" } else { "End process" })
+                                danger("confirm", action)
                                     .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
                             ),
                     )
@@ -1224,8 +1244,15 @@ impl Kounter {
         match self.processes.pending {
             None => Pane::Buttons,
             Some(Pending::Priority) => Pane::Priority,
-            Some(Pending::End { kill: false, .. }) => Pane::ConfirmEnd,
-            Some(Pending::End { kill: true, .. }) => Pane::ConfirmKill,
+            Some(Pending::Signal {
+                signal: Signal::Kill,
+                ..
+            }) => Pane::ConfirmKill,
+            Some(Pending::Signal {
+                signal: Signal::Suspend,
+                ..
+            }) => Pane::ConfirmSuspend,
+            Some(Pending::Signal { .. }) => Pane::ConfirmEnd,
         }
     }
 
@@ -1240,11 +1267,12 @@ impl Kounter {
         Some((d.pid, d.start_time?))
     }
 
-    fn ask_end(&mut self, kill: bool, cx: &mut Context<Self>) {
+    /// Ask before sending `signal` (End, Kill or Suspend) to the selected process.
+    fn ask(&mut self, signal: Signal, cx: &mut Context<Self>) {
         if let Some(target) = self.end_target(cx) {
-            self.processes.pending = Some(Pending::End {
+            self.processes.pending = Some(Pending::Signal {
                 target,
-                kill,
+                signal,
                 handle: actions::Handle::open(target.0),
             });
         } else if let Some(pid) = self.selected_process(cx) {
@@ -1254,7 +1282,7 @@ impl Kounter {
     }
 
     pub(super) fn check_confirmation(&mut self, cx: &mut Context<Self>) {
-        if let Some(Pending::End { target, .. }) = self.processes.pending
+        if let Some(Pending::Signal { target, .. }) = self.processes.pending
             && self.end_target(cx) != Some(target)
         {
             self.close_details(cx);
@@ -1263,16 +1291,15 @@ impl Kounter {
 
     fn confirm(&mut self, cx: &mut Context<Self>) {
         self.check_confirmation(cx);
-        let Some(Pending::End {
+        let Some(Pending::Signal {
             target: (pid, start),
-            kill,
+            signal,
             handle,
         }) = self.processes.pending.take()
         else {
             return;
         };
-        let signal = if kill { Signal::Kill } else { Signal::End };
-        if self.act(pid, |_| handle?.send(signal), cx) && !kill {
+        if self.act(pid, |_| handle?.send(signal), cx) && signal == Signal::End {
             self.processes.ended = Some((pid, start, Instant::now()));
         }
     }
@@ -1312,10 +1339,16 @@ impl Kounter {
         };
         match (key, self.pane()) {
             ("delete", Pane::Buttons) if d.uid == self.uid => {
-                let kill = self.lingering(d);
-                self.ask_end(kill, cx);
+                let signal = if self.lingering(d) {
+                    Signal::Kill
+                } else {
+                    Signal::End
+                };
+                self.ask(signal, cx);
             }
-            ("enter", Pane::ConfirmEnd | Pane::ConfirmKill) => self.confirm(cx),
+            ("enter", Pane::ConfirmEnd | Pane::ConfirmKill | Pane::ConfirmSuspend) => {
+                self.confirm(cx)
+            }
             ("escape", pane) if pane != Pane::Buttons => self.processes.pending = None,
             _ => return false,
         }

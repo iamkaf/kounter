@@ -451,6 +451,32 @@ fn delete_escalates_to_force_quit_when_end_is_ignored(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn suspend_asks_first_and_is_not_offered_for_the_compositor(cx: &mut TestAppContext) {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let me = process(child.id(), 1, "sleep", 0.0);
+    let (view, cx) = open_processes(cx, vec![me.clone()]);
+    click(cx, &format!("process {}", me.pid));
+    view.update(cx, |v, cx| v.show(vec![me.clone()], Some(detail(&me)), cx));
+    cx.run_until_parked();
+    click(cx, "button suspend");
+    assert_eq!(cx.read(|cx| view.read(cx).pane()), Pane::ConfirmSuspend);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(cx.read(|cx| view.read(cx).pane()), Pane::Buttons);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let mut kwin = process(child.id(), 1, "kwin_wayland", 0.0);
+    kwin.pid = child.id();
+    view.update(cx, |v, cx| v.show(vec![kwin.clone()], Some(detail(&kwin)), cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("button suspend").is_none());
+    assert!(cx.debug_bounds("button end").is_some());
+}
+
+#[gpui::test]
 fn compare_history_and_inspect_without_leaving_overview(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     let proc = process(33, 1, "editor", 11.);
