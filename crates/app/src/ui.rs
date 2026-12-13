@@ -930,6 +930,8 @@ impl Render for Kounter {
             Page::Overview | Page::Cpu | Page::Memory | Page::Gpu | Page::Disks
         );
         let narrow = has_ranking && window.viewport_size().width < px(SIDE_BY_SIDE);
+        let stale =
+            matches!(self.data.status, Status::Unavailable(_)) && self.data.summary.is_some();
         crate::graph::set_newest(self.data.last_seq().unwrap_or(0));
         let content = div().flex().flex_1().min_w_0().min_h_0();
         let content = if narrow && self.ranking_open {
@@ -990,19 +992,31 @@ impl Render for Kounter {
             }))
             .child(self.title_bar(window, cx))
             .child(self.navigation(window, cx))
-            .child(content)
+            // Readings from before the collector went away are dimmed, so nobody takes them
+            // for current ones.
+            .child(content.when(stale, |d| d.opacity(0.45)))
             .when(narrow, |d| d.child(self.ranking_toggle(cx)))
             .when(self.data.status != Status::Running, |d| {
                 let message = match &self.data.status {
+                    Status::Unavailable(why) if stale => {
+                        format!("Collector {why}: these readings are from before it stopped.")
+                    }
                     Status::Unavailable(why) => format!("Collector {why}"),
                     _ => "Connecting…".into(),
                 };
                 d.child(
-                    kit::label(message)
+                    div()
+                        .debug_selector(|| "collector status".into())
+                        .flex_none()
                         .px(px(18.))
                         .py(px(6.))
                         .truncate()
-                        .bg(hsla(SURFACE)),
+                        .text_size(px(13.))
+                        .border_t_1()
+                        .border_color(hsla(LINE))
+                        .bg(hsla(SURFACE))
+                        .text_color(hsla(if stale { WARM } else { MUTED }))
+                        .child(message),
                 )
             })
     }
