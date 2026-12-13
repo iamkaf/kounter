@@ -950,11 +950,14 @@ impl Collector {
         if self.last_proc_scan.is_none() {
             self.scan_processes(now);
         }
+        // A number also finds the process with that PID.
+        let pid: Option<u32> = filter.trim().parse().ok();
         let mut rows: Vec<(&u32, &Proc)> = self
             .procs
             .iter()
-            .filter(|(_, p)| {
+            .filter(|(id, p)| {
                 filter.is_empty()
+                    || pid == Some(**id)
                     || contains_ignore_case(&p.name, filter)
                     || contains_ignore_case(&p.cmdline, filter)
             })
@@ -1895,6 +1898,8 @@ mod tests {
         assert!(c.history("nope", 60).is_none());
         assert!(c.processes("nope", "", 0).is_err());
         assert!(c.processes(sort::CPU, "", 3).unwrap().len() <= 3);
+        let by_pid = c.processes(sort::CPU, &me.to_string(), 0).unwrap();
+        assert!(by_pid.iter().any(|r| r.pid == me));
         let s = c.summary();
         assert!(s.contains_key(summary::MEM_TOTAL));
         // With a readable GPU, its keys and history are there; without one, neither is.

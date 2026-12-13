@@ -509,7 +509,11 @@ fn suspendable(d: &Detail) -> bool {
     d.pid != std::process::id()
         && !matches!(
             d.name.as_str(),
-            "kounter" | "kounter-collector" | "kwin_wayland" | "kwin_wayland_wrapper" | "kwin_x11"
+            "kounter"
+                | "kounter-collector"
+                | "kwin_wayland"
+                | "kwin_wayland_wrapper"
+                | "kwin_x11"
                 | "Xwayland"
         )
 }
@@ -1126,9 +1130,10 @@ impl Kounter {
                     )))
                 })
                 .when(!stopped && suspendable(d), |r| {
-                    r.child(button("suspend", "Suspend").on_click(cx.listener(
-                        |this, _, _, cx| this.ask(Signal::Suspend, cx),
-                    )))
+                    r.child(
+                        button("suspend", "Suspend")
+                            .on_click(cx.listener(|this, _, _, cx| this.ask(Signal::Suspend, cx))),
+                    )
                 })
                 .child(
                     button("priority", "Priority…").on_click(cx.listener(|this, _, _, cx| {

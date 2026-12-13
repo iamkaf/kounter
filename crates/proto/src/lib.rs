@@ -329,7 +329,8 @@ pub trait Kounter {
     /// the order of their first thread.
     async fn per_core_load(&self) -> zbus::Result<Vec<f64>>;
 
-    /// Processes matching `filter` (case-insensitive, name or command line; empty matches all),
+    /// Processes matching `filter` (case-insensitive, name or command line, or the PID when it
+    /// is a number; empty matches all),
     /// sorted by `sort` (see [`sort`]), at most `limit` of them (0 for all).
     ///
     /// The collector scans processes only while clients keep calling this (at least every

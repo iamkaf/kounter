@@ -470,7 +470,9 @@ fn suspend_asks_first_and_is_not_offered_for_the_compositor(cx: &mut TestAppCont
 
     let mut kwin = process(child.id(), 1, "kwin_wayland", 0.0);
     kwin.pid = child.id();
-    view.update(cx, |v, cx| v.show(vec![kwin.clone()], Some(detail(&kwin)), cx));
+    view.update(cx, |v, cx| {
+        v.show(vec![kwin.clone()], Some(detail(&kwin)), cx)
+    });
     cx.run_until_parked();
     assert!(cx.debug_bounds("button suspend").is_none());
     assert!(cx.debug_bounds("button end").is_some());
