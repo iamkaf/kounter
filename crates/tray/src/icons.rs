@@ -57,6 +57,50 @@ impl Pixmap {
         }
     }
 
+    /// Put a thin dark edge under everything drawn, so the light shapes still stand out on a
+    /// light panel. On a dark one it barely shows.
+    fn edge(&mut self) {
+        const STRENGTH: f32 = 0.55;
+        let n = self.size;
+        let alpha: Vec<f32> = self
+            .data
+            .chunks(4)
+            .map(|px| f32::from(px[0]) / 255.0)
+            .collect();
+        for y in 0..n {
+            for x in 0..n {
+                let mut near = 0.0f32;
+                for (dx, dy) in [
+                    (-1, 0),
+                    (1, 0),
+                    (0, -1),
+                    (0, 1),
+                    (-1, -1),
+                    (1, -1),
+                    (-1, 1),
+                    (1, 1),
+                ] {
+                    let (nx, ny) = (x as isize + dx, y as isize + dy);
+                    if (0..n as isize).contains(&nx) && (0..n as isize).contains(&ny) {
+                        near = near.max(alpha[ny as usize * n + nx as usize]);
+                    }
+                }
+                let under = near * STRENGTH;
+                let i = (y * n + x) * 4;
+                let a = alpha[y * n + x];
+                if under <= a {
+                    continue;
+                }
+                // The pixel over a black edge of alpha `under`.
+                let out = a + under * (1.0 - a);
+                for c in 1..4 {
+                    self.data[i + c] = (f32::from(self.data[i + c]) * a / out).round() as u8;
+                }
+                self.data[i] = (out * 255.0).round() as u8;
+            }
+        }
+    }
+
     /// The alpha of the pixel at (x, y).
     #[cfg(test)]
     pub fn alpha(&self, x: usize, y: usize) -> u8 {
@@ -85,6 +129,7 @@ pub fn bars(size: usize, values: &[f64]) -> Pixmap {
         let h = ((bottom - top) * frac).max(s);
         p.rect(x0, bottom - h, x0 + width, bottom, CPU, 1.0);
     }
+    p.edge();
     p
 }
 
@@ -109,6 +154,7 @@ pub fn fill(size: usize, frac: f64) -> Pixmap {
     p.rect(ix0, iy0, ix1, iy1, MEMORY, TRACK * 0.6);
     let h = (iy1 - iy0) * frac.clamp(0.0, 1.0) as f32;
     p.rect(ix0, iy1 - h, ix1, iy1, MEMORY, 1.0);
+    p.edge();
     p
 }
 
@@ -146,6 +192,7 @@ pub fn ring(size: usize, frac: f64) -> Pixmap {
             p.put(x, y, GPU, arc / total);
         }
     }
+    p.edge();
     p
 }
 
@@ -180,6 +227,20 @@ mod tests {
         // The inside runs from y 5.5 to 18.5: filled below 12, track above.
         assert_eq!(p.alpha(12, 15), 255);
         assert!(p.alpha(12, 8) < 100, "{}", p.alpha(12, 8));
+    }
+
+    #[test]
+    fn shapes_have_a_dark_edge_for_light_panels() {
+        let p = ring(24, 1.0);
+        // At the ring's outer edge (radius 10 around 12, 12): the color darkened by the edge
+        // under it, and more opaque than the ring's own coverage there.
+        let i = (12 * 24 + 22) * 4;
+        assert!(p.data[i] > 120, "alpha {}", p.data[i]);
+        assert!(p.data[i + 1] < 0xE0, "{:?}", &p.data[i..i + 4]);
+        // Inside, the color is the GPU's.
+        let i = (12 * 24 + 20) * 4;
+        assert_eq!(p.data[i], 255);
+        assert_eq!(p.data[i + 1], 0xFF);
     }
 
     #[test]

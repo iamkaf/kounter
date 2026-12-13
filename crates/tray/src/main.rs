@@ -132,13 +132,16 @@ fn show_app(proxy: Option<KounterProxy<'static>>) {
     }
 }
 
-fn parse_args() -> Result<Vec<Kind>, String> {
+/// The icons to show, and whether they were asked for by name.
+fn parse_args() -> Result<(Vec<Kind>, bool), String> {
     let mut kinds = vec![Kind::Cpu, Kind::Memory, Kind::Gpu];
+    let mut chosen = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--only" => {
                 let list = args.next().ok_or("--only needs a list")?;
+                chosen = true;
                 kinds = list
                     .split(',')
                     .map(|s| match s.trim() {
@@ -157,11 +160,11 @@ fn parse_args() -> Result<Vec<Kind>, String> {
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
-    Ok(kinds)
+    Ok((kinds, chosen))
 }
 
 fn main() {
-    let kinds = match parse_args() {
+    let (kinds, chosen) = match parse_args() {
         Ok(k) => k,
         Err(e) => {
             if !e.is_empty() {
@@ -193,7 +196,9 @@ fn main() {
             },
             proxy: proxy.clone(),
         };
-        match item.spawn() {
+        // The panel may start after the tray (at login, or when Plasma restarts): wait for
+        // it rather than exit.
+        match item.assume_sni_available(true).spawn() {
             Ok(h) => handles.push((kind, h)),
             Err(e) => {
                 eprintln!("kounter-tray: no tray to show icons in: {e}");
@@ -206,6 +211,16 @@ fn main() {
     let mut next = Instant::now();
     loop {
         let readings = proxy.as_ref().map(read);
+        // Without a GPU the collector can read, an empty ring says nothing: drop it, unless
+        // it was asked for by name.
+        if !chosen
+            && let Some(Ok(r)) = &readings
+            && !r.contains_key(&Kind::Gpu)
+            && let Some(i) = handles.iter().position(|(k, _)| *k == Kind::Gpu)
+        {
+            let (_, gpu) = handles.remove(i);
+            gpu.shutdown();
+        }
         for (kind, handle) in &handles {
             let r = match &readings {
                 Some(Ok(r)) => r.get(kind).cloned().unwrap_or_else(|| Reading {
