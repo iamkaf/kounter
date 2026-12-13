@@ -346,7 +346,9 @@ pub trait Kounter {
     async fn sensors(&self) -> zbus::Result<Vec<SensorInfo>>;
 
     /// Sample every `ms` milliseconds (250 to 5000) from now on, and remember it across
-    /// restarts. Returns the interval in effect. The hour of history keeps its newest samples.
+    /// restarts. Returns the interval in effect. The hour of history is re-timed to the new
+    /// interval (each new sample the largest of the old ones it covers), so `History` keeps
+    /// one value per tick at the new rate.
     async fn set_tick(&self, ms: u32) -> zbus::Result<u32>;
 
     /// Raise the desktop app's window, or start the app if it isn't running.

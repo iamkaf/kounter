@@ -316,13 +316,14 @@ impl Collector {
     }
 
     /// Sample every `tick` from now on (clamped to 250 ms – 5 s). The history keeps an hour:
-    /// its rings grow or shrink to the new rate, keeping their newest samples, which were
-    /// taken at the old rate.
+    /// its samples are re-timed to the new rate, so they still cover the time they did and
+    /// clients can draw them on the new rate's time scale.
     pub fn set_tick(&mut self, tick: Duration) -> Duration {
         let tick = tick.clamp(MIN_TICK, MAX_TICK);
         if tick == self.tick {
             return tick;
         }
+        let old = self.tick;
         self.tick = tick;
         let capacity = samples_in(HISTORY, tick);
         for ring in [
@@ -336,14 +337,14 @@ impl Collector {
             &mut self.hist_gpu,
             &mut self.hist_gpu_mem,
         ] {
-            ring.resize(capacity);
+            ring.resample(old, tick, capacity);
         }
         for ring in &mut self.hist_threads {
-            ring.resize(capacity);
+            ring.resample(old, tick, capacity);
         }
         let watch = samples_in(SPARKLINE, tick);
         for w in self.watched.values_mut() {
-            w.cpu.resize(watch);
+            w.cpu.resample(old, tick, watch);
         }
         tick
     }

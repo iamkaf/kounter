@@ -20,11 +20,30 @@ impl Ring {
         }
     }
 
-    /// Change the capacity, keeping the newest samples that fit.
-    pub fn resize(&mut self, capacity: usize) {
+    /// Re-time samples taken every `from` as if taken every `to`, keeping as many as fit in
+    /// `capacity`: a slower rate keeps the largest sample of each new interval, a faster one
+    /// repeats each sample. The newest stays newest, and the span they cover stays the same.
+    pub fn resample(
+        &mut self,
+        from: std::time::Duration,
+        to: std::time::Duration,
+        capacity: usize,
+    ) {
+        let (from, to) = (from.as_millis().max(1), to.as_millis().max(1));
+        let old: Vec<f64> = self.last(self.len).collect();
+        let span = old.len() as u128 * from;
+        let n = usize::try_from(span.div_ceil(to))
+            .unwrap_or(usize::MAX)
+            .min(capacity.max(1));
         let mut r = Ring::new(capacity);
-        let keep = self.len.min(r.buf.len());
-        for v in self.last(keep) {
+        // New sample j (0 the newest) covers [j·to, (j+1)·to) before now; old sample k covers
+        // [k·from, (k+1)·from).
+        for j in (0..n as u128).rev() {
+            let first = (j * to / from) as usize;
+            let last = (((j + 1) * to).div_ceil(from) as usize).clamp(first + 1, old.len());
+            let v = (first..last)
+                .map(|k| old[old.len() - 1 - k])
+                .fold(f64::NEG_INFINITY, f64::max);
             r.push(v);
         }
         r.pushed = self.pushed;
@@ -107,16 +126,34 @@ mod tests {
     }
 
     #[test]
-    fn resize_keeps_the_newest() {
-        let mut r = Ring::new(5);
-        for v in 1..=5 {
-            r.push(f64::from(v));
+    fn resample_keeps_the_span_and_the_peaks() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let mut r = Ring::new(8);
+        for v in [1.0, 2.0, 9.0, 4.0, 5.0, 6.0] {
+            r.push(v);
         }
-        r.resize(3);
-        assert_eq!(r.last(10).collect::<Vec<_>>(), [3.0, 4.0, 5.0]);
-        r.resize(6);
-        r.push(6.0);
-        assert_eq!(r.last(10).collect::<Vec<_>>(), [3.0, 4.0, 5.0, 6.0]);
+        // 1 s to 2 s: three samples, each the larger of a pair, the newest pair last.
+        let mut slow = r.clone();
+        slow.resample(ms(1000), ms(2000), 4);
+        assert_eq!(slow.last(10).collect::<Vec<_>>(), [2.0, 9.0, 6.0]);
+        // 1 s to 500 ms: each sample twice, as many as fit (the newest).
+        let mut fast = r.clone();
+        fast.resample(ms(1000), ms(500), 8);
+        assert_eq!(
+            fast.last(10).collect::<Vec<_>>(),
+            [9.0, 9.0, 4.0, 4.0, 5.0, 5.0, 6.0, 6.0]
+        );
+        // Rates that don't divide: 1 s to 750 ms covers 6 s in 8 samples.
+        let mut odd = r.clone();
+        odd.resample(ms(1000), ms(750), 100);
+        assert_eq!(odd.len(), 8);
+        assert_eq!(odd.last(1).next(), Some(6.0));
+        assert_eq!(odd.last(100).fold(0.0, f64::max), 9.0);
+        // Nothing yet: still nothing.
+        let mut empty = Ring::new(3);
+        empty.resample(ms(1000), ms(250), 12);
+        assert!(empty.is_empty());
     }
 
     #[test]
