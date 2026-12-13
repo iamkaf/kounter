@@ -929,6 +929,7 @@ impl Render for Kounter {
             Page::Overview | Page::Cpu | Page::Memory | Page::Gpu | Page::Disks
         );
         let narrow = has_ranking && window.viewport_size().width < px(SIDE_BY_SIDE);
+        crate::graph::set_newest(self.data.last_seq().unwrap_or(0));
         let content = div().flex().flex_1().min_w_0().min_h_0();
         let content = if narrow && self.ranking_open {
             content.child(self.ranking(window, cx))

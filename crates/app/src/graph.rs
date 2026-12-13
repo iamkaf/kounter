@@ -5,6 +5,17 @@ use gpui::{
     App, Bounds, Hsla, IntoElement, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point,
     StrokeOptions, Styled, Window, canvas, fill, point, px, size,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The collector's sequence number of the newest sample being drawn. Zoomed-out graphs group
+/// samples into buckets by this absolute position, so a bucket keeps the same samples as the
+/// line scrolls and the line doesn't shimmer from one tick to the next.
+static NEWEST: AtomicU64 = AtomicU64::new(0);
+
+/// Set the sequence number of the newest sample that graphs created from now on end with.
+pub fn set_newest(seq: u64) {
+    NEWEST.store(seq, Ordering::Relaxed);
+}
 
 #[derive(Clone, Copy)]
 pub struct Graph {
@@ -20,6 +31,8 @@ pub struct Graph {
     pub min: f32,
     /// The smallest top edge when scaling, so a quiet line stays near the bottom.
     pub min_max: f32,
+    /// The sequence number of the last value; see [`set_newest`].
+    pub newest: u64,
 }
 
 impl Graph {
@@ -32,6 +45,7 @@ impl Graph {
             max: Some(100.0),
             min: 0.0,
             min_max: 1.0,
+            newest: NEWEST.load(Ordering::Relaxed),
         }
     }
 
@@ -131,7 +145,8 @@ impl Graph {
     }
 
     /// Keep extrema in time order when zoomed out. A one-tick spike must stay
-    /// visible even when several seconds share a pixel.
+    /// visible even when several seconds share a pixel. Buckets start at multiples of their
+    /// size in the collector's sequence, so each keeps its samples from tick to tick.
     fn points(&self, bounds: Bounds<Pixels>, values: &[f32], slots: usize) -> Vec<Point<Pixels>> {
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
@@ -172,12 +187,17 @@ impl Graph {
         if bucket == 1 || values.len() < 3 {
             return (0..values.len()).map(at).collect();
         }
-        let mut out = Vec::with_capacity(values.len() / bucket * 2 + 4);
+        let mut out = Vec::with_capacity(values.len() / bucket * 2 + 6);
         out.push(at(0));
-        for start in (1..values.len() - 1).step_by(bucket) {
+        // The sequence number of `values[0]`.
+        let base = self.newest.wrapping_sub(values.len() as u64 - 1);
+        let mut start = 1;
+        while start < values.len() - 1 {
+            let into = (base.wrapping_add(start as u64) % bucket as u64) as usize;
+            let end = (start + bucket - into).min(values.len() - 1);
             let mut lo = start;
             let mut hi = start;
-            for i in start + 1..start.saturating_add(bucket).min(values.len() - 1) {
+            for i in start + 1..end {
                 if values[i] < values[lo] {
                     lo = i;
                 }
@@ -189,6 +209,7 @@ impl Graph {
             if lo != hi {
                 out.push(at(lo.max(hi)));
             }
+            start = end;
         }
         out.push(at(values.len() - 1));
         out
@@ -259,7 +280,28 @@ mod tests {
             pts.windows(2)
                 .any(|pair| pair[0].y == px(0.) && pair[1].y == px(100.))
         );
-        assert!(pts.len() <= 301, "{} points", pts.len());
+        assert!(pts.len() <= 303, "{} points", pts.len());
         assert_eq!(pts.last().map(|p| p.x), Some(px(600.)));
+    }
+
+    #[test]
+    fn zoomed_out_buckets_hold_still_as_the_line_scrolls() {
+        let wave = |i: u64| ((i * 7919) % 101) as f32;
+        let at = |newest: u64| {
+            let mut g = Graph::new(gpui::black()).line_width(0.0);
+            g.newest = newest;
+            let values: Vec<f32> = (newest + 1 - 3600..=newest).map(wave).collect();
+            g.points(bounds(600., 100.), &values, 3600)
+        };
+        let (a, b) = (at(10_000), at(10_001));
+        let step = 600. / 3599.;
+        // Every point inside the line is the same sample one step further left a tick later.
+        for p in &a[4..a.len() - 4] {
+            assert!(
+                b.iter()
+                    .any(|q| (f32::from(q.x) - (f32::from(p.x) - step)).abs() < 1e-3 && q.y == p.y),
+                "{p:?} moved"
+            );
+        }
     }
 }

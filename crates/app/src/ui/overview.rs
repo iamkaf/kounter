@@ -198,6 +198,7 @@ impl Kounter {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let d = self.history.frozen.as_deref().unwrap_or(&self.data);
+        crate::graph::set_newest(d.last_seq().unwrap_or(0));
         let paused = self.history.frozen.is_some();
         let compact = window.viewport_size().height < px(760.);
         let short = window.viewport_size().height < px(570.);

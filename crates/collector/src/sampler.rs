@@ -780,7 +780,7 @@ impl Collector {
         Some(self.ring(name)?.last(n).collect())
     }
 
-    /// The last minute of a metric, averaged down to at most `points` values.
+    /// The last minute of a metric, brought down to at most `points` values (each a bucket's peak).
     pub fn sparkline(&self, name: &str, points: u32) -> Option<Vec<f64>> {
         let n = samples_in(SPARKLINE, self.tick);
         Some(self.ring(name)?.downsample(n, points as usize))

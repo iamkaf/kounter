@@ -301,7 +301,9 @@ pub trait Kounter {
     /// Up to `seconds` of a metric's history, oldest first, one value per tick.
     async fn history(&self, metric: &str, seconds: u32) -> zbus::Result<Vec<f64>>;
 
-    /// The last 60 seconds of a metric, averaged down to at most `points` values.
+    /// The last 60 seconds of a metric, brought down to at most `points` values: each the
+    /// largest in its bucket, so a one-tick spike still shows. Buckets start at fixed
+    /// positions in the collector's sequence, so the values don't shift from tick to tick.
     async fn sparkline(&self, metric: &str, points: u32) -> zbus::Result<Vec<f64>>;
 
     /// Latest load of each hardware thread, percent.
