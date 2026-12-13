@@ -200,7 +200,8 @@ mod tests {
         assert_eq!(temperature_alert(74.0, -1.0), None);
         assert_eq!(temperature_alert(75.0, -1.0), Some(WARM));
         assert_eq!(temperature_alert(85.0, -1.0), Some(HOT));
-        assert_eq!(temperature_alert(85.0, 100.0), Some(WARM));
+        assert_eq!(temperature_alert(85.0, 100.0), None);
+        assert_eq!(temperature_alert(90.0, 100.0), Some(WARM));
     }
 
     #[test]
