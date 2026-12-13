@@ -569,6 +569,7 @@ fn disks_do_not_show_mount_usage_from_a_previous_visit(cx: &mut TestAppContext) 
                     mounts: vec!["/mnt/archive".into()],
                     used: 1,
                     total: 2,
+                    available: 1,
                 }]),
                 ..Data::default()
             },

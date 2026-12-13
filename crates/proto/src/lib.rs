@@ -175,7 +175,7 @@ pub struct DiskInfo {
     pub size: u64,
 }
 
-/// One mounted filesystem in `Filesystems()`. D-Bus signature `(ssastt)`.
+/// One mounted filesystem in `Filesystems()`. D-Bus signature `(ssasttt)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct FilesystemInfo {
     /// The block device it lives on, without `/dev/`: `nvme0n1p3`, `dm-0`.
@@ -189,6 +189,22 @@ pub struct FilesystemInfo {
     pub used: u64,
     /// Bytes in all.
     pub total: u64,
+    /// Bytes an ordinary user can still write (`df`'s Avail). Less than `total − used` where
+    /// blocks are reserved for root, as ext4 reserves 5%.
+    pub available: u64,
+}
+
+impl FilesystemInfo {
+    /// How full it is, 0 to 1, as `df` counts it: used against used plus available, so the
+    /// blocks reserved for root count as full.
+    pub fn fullness(&self) -> f64 {
+        let usable = self.used.saturating_add(self.available);
+        if usable == 0 {
+            0.0
+        } else {
+            (self.used as f64 / usable as f64).clamp(0.0, 1.0)
+        }
+    }
 }
 
 /// One network interface in `Interfaces()`. D-Bus signature `(sssddttas)`.
@@ -357,4 +373,33 @@ pub trait Kounter {
     /// Emitted after each sample.
     #[zbus(signal)]
     fn tick(&self, seq: u64) -> zbus::Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullness_counts_reserved_blocks_as_full() {
+        // 100 GiB of ext4 with 5% reserved, 76 GiB used: df says 80%, not 76%.
+        let gib = 1 << 30;
+        let fs = FilesystemInfo {
+            device: "sda1".into(),
+            fstype: "ext4".into(),
+            mounts: vec!["/".into()],
+            used: 76 * gib,
+            total: 100 * gib,
+            available: 19 * gib,
+        };
+        assert!((fs.fullness() - 0.8).abs() < 1e-9);
+        assert_eq!(
+            FilesystemInfo {
+                used: 0,
+                available: 0,
+                ..fs
+            }
+            .fullness(),
+            0.0
+        );
+    }
 }

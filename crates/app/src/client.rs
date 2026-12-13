@@ -1001,6 +1001,7 @@ pub(crate) mod tests {
                 mounts: vec!["/".into()],
                 used: 1,
                 total: 2,
+                available: 1,
             }]),
             ..Update::default()
         });

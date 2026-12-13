@@ -1431,7 +1431,7 @@ pub fn filesystems() -> Vec<FilesystemInfo> {
     let mut out: Vec<FilesystemInfo> = disk_mounts(&buf)
         .into_iter()
         .filter_map(|g| {
-            let (used, total) = g.mounts.iter().find_map(|m| statvfs(m))?;
+            let (used, total, available) = g.mounts.iter().find_map(|m| statvfs(m))?;
             Some(FilesystemInfo {
                 device: device_name(g.source),
                 fstype: String::from_utf8_lossy(g.fstype).into_owned(),
@@ -1442,6 +1442,7 @@ pub fn filesystems() -> Vec<FilesystemInfo> {
                     .collect(),
                 used,
                 total,
+                available,
             })
         })
         .collect();
@@ -1495,8 +1496,8 @@ fn device_name(source: &[u8]) -> String {
     )
 }
 
-/// Bytes used and in all, counted as `df` does.
-fn statvfs(path: &[u8]) -> Option<(u64, u64)> {
+/// Bytes used, in all, and available to an ordinary user, counted as `df` does.
+fn statvfs(path: &[u8]) -> Option<(u64, u64, u64)> {
     let path = CString::new(path).ok()?;
     // SAFETY: an all-zero statvfs is a valid value for statvfs to overwrite.
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -1508,6 +1509,7 @@ fn statvfs(path: &[u8]) -> Option<(u64, u64)> {
     Some((
         st.f_blocks.saturating_sub(st.f_bfree).saturating_mul(block),
         st.f_blocks.saturating_mul(block),
+        st.f_bavail.saturating_mul(block),
     ))
 }
 

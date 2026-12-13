@@ -322,6 +322,7 @@ fn sample_data(page: Page) -> Data {
                 mounts: vec!["/".to_owned(), "/home".to_owned()],
                 used: 1_210_000_000_000,
                 total: 1_990_000_000_000,
+                available: 780_000_000_000,
             },
             FilesystemInfo {
                 device: "nvme0n1p2".to_owned(),
@@ -329,6 +330,7 @@ fn sample_data(page: Page) -> Data {
                 mounts: vec!["/boot".to_owned()],
                 used: 410_000_000,
                 total: 1_020_000_000,
+                available: 540_000_000,
             },
             FilesystemInfo {
                 device: "nvme0n1p1".to_owned(),
@@ -336,6 +338,7 @@ fn sample_data(page: Page) -> Data {
                 mounts: vec!["/boot/efi".to_owned()],
                 used: 19_000_000,
                 total: 627_000_000,
+                available: 608_000_000,
             },
             FilesystemInfo {
                 device: "sda1".to_owned(),
@@ -343,6 +346,7 @@ fn sample_data(page: Page) -> Data {
                 mounts: vec!["/mnt/archive".to_owned()],
                 used: 3_620_000_000_000,
                 total: 3_940_000_000_000,
+                available: 123_000_000_000,
             },
         ]),
         interfaces: vec![

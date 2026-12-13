@@ -144,7 +144,7 @@ impl Kounter {
     fn filesystems_card(&self) -> impl IntoElement {
         let list = self.data.filesystems.as_deref().unwrap_or_default();
         let rows = list.iter().enumerate().map(|(i, fs)| {
-            let used = kit::share(fs.used, fs.total);
+            let used = fs.fullness() as f32;
             let color = if used >= 0.95 {
                 HOT
             } else if used >= 0.85 {
