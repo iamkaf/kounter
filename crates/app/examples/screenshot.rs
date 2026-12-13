@@ -10,7 +10,8 @@
 //! memory, gpu, disks, network, sensors or settings; `--processes` and `--settings` are short
 //! for two of them. On the Processes page the busiest process (or firefox, in the made-up
 //! readings) is selected and expanded. `--size` sets the window's size in logical pixels
-//! (1280x960 by default). `--accent` draws with another accent color.
+//! (1280x960 by default). `--accent` draws with another accent color, and `--threads N` makes
+//! up a CPU with N threads.
 
 use gpui::{AppContext as _, HeadlessAppContext, px, size};
 use kounter::client::{self, Data, Detail, Gpu, Processes, Series, Status, Summary, Want};
@@ -27,6 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut page = Page::Overview;
     let mut accent = None;
     let mut window_size = (1280.0, 960.0);
+    let mut thread_count = None;
     let mut out = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -51,6 +53,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (w, h) = spec.split_once('x').ok_or("--size needs WxH")?;
                 window_size = (w.parse()?, h.parse()?);
             }
+            "--threads" => {
+                thread_count = Some(args.next().ok_or("--threads needs a count")?.parse()?);
+            }
             "--accent" => {
                 let hex = args.next().ok_or("--accent needs a color")?;
                 accent = Some(u32::from_str_radix(hex.trim_start_matches('#'), 16)?);
@@ -65,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data = if live {
         live_data(page)?
     } else {
-        sample_data(page)
+        sample_data(page, thread_count)
     };
     let select = if processes && !list {
         data.detail_pid
@@ -189,7 +194,7 @@ fn live_data(page: Page) -> zbus::Result<Data> {
 }
 
 /// Deterministic desktop workload with bursts and stretches of idle time.
-fn sample_data(page: Page) -> Data {
+fn sample_data(page: Page, thread_count: Option<usize>) -> Data {
     let wave = |n: usize, base: f32, amp: f32, seed: f32| -> Series {
         let mut state = (seed as u32).wrapping_add(1);
         (0..n)
@@ -212,10 +217,14 @@ fn sample_data(page: Page) -> Data {
             })
             .collect()
     };
-    let threads = [
+    let threads: Vec<f64> = [
         64., 12., 48., 7., 31., 3., 82., 22., 9., 15., 5., 41., 27., 2., 58., 11., 6., 19., 36.,
         4., 72., 8., 14., 25.,
-    ];
+    ]
+    .into_iter()
+    .cycle()
+    .take(thread_count.unwrap_or(24))
+    .collect();
     let proc = |name: &str, pid, ppid, cpu, memory: u64, disk: f64, threads| ProcessInfo {
         pid,
         ppid,
@@ -237,7 +246,7 @@ fn sample_data(page: Page) -> Data {
             seq: 4000,
             tick_ms: 1000,
             cpu: 23.4,
-            cpu_threads: 24,
+            cpu_threads: threads.len() as u32,
             cpu_cores: Some(12),
             cpu_model: Some("AMD Ryzen 9 7900X 12-Core Processor".to_owned()),
             freq_mhz: Some(4210.0),
@@ -283,7 +292,7 @@ fn sample_data(page: Page) -> Data {
         disk_write: wave(3600, 2_300_000.0, 4_000_000.0, 19.0),
         gpu: wave(3600, 38.0, 46.0, 17.0),
         gpu_mem: wave(3600, 41.0, 2.0, 23.0),
-        threads: threads.to_vec(),
+        threads: threads.clone(),
         thread_history: threads
             .iter()
             .enumerate()
