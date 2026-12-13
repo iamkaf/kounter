@@ -216,20 +216,27 @@ impl Graph {
     }
 }
 
-/// A round top for an axis that shows `values`: 1, 1.5, 2, 3, 5 or 7.5 times a power of ten, at least
-/// `floor`, with a little headroom so the peak doesn't touch the top edge.
+/// A round top for an axis of rates that shows `values`: 1, 1.5, 2, 3, 5 or 7.5 times a power
+/// of ten in the binary unit the axis shows it in (`15 MiB/s`), at least `floor`, with a little
+/// headroom so the peak doesn't touch the top edge.
 pub fn nice_max(values: impl IntoIterator<Item = f32>, floor: f32) -> f32 {
     let peak = values.into_iter().fold(floor, f32::max) * 1.1;
     if !peak.is_finite() || peak <= 0.0 {
         return floor.max(1.0);
     }
+    // The unit format::rate shows it in: up at 1000, by 1024.
+    let mut unit = 1.0;
+    while peak / unit >= 1000.0 && unit < 1024f32.powi(3) {
+        unit *= 1024.0;
+    }
+    let peak = peak / unit;
     let power = 10f32.powf(peak.log10().floor());
     for step in [1.0, 1.5, 2.0, 3.0, 5.0, 7.5, 10.0] {
         if step * power >= peak {
-            return step * power;
+            return step * power * unit;
         }
     }
-    10.0 * power
+    10.0 * power * unit
 }
 
 #[cfg(test)]
@@ -263,8 +270,9 @@ mod tests {
     fn nice_maxima() {
         assert_eq!(nice_max([0.0, 3.0], 1.0), 5.0);
         assert_eq!(nice_max([95.0], 1.0), 150.0);
-        assert_eq!(nice_max([], 16_000.0), 20_000.0);
-        assert_eq!(nice_max([1.2e6], 1.0), 1.5e6);
+        // In binary units: 20 KiB/s and 1.5 MiB/s.
+        assert_eq!(nice_max([], 16_000.0), 20.0 * 1024.0);
+        assert_eq!(nice_max([1.2e6], 1.0), 1.5 * 1024.0 * 1024.0);
         assert_eq!(nice_max([f32::NAN], 10.0), 15.0);
     }
 

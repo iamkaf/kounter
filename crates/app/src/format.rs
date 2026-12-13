@@ -1,11 +1,12 @@
 //! Turning readings into the short strings the UI shows.
 
-/// Memory in binary units, as system monitors usually count it: `412 MiB`, `3.1 GiB`.
+/// Sizes in binary units, as system monitors usually count them: `412 MiB`, `3.1 GiB`. Every
+/// unit steps up at 1000 (dividing by 1024), so a number never takes four digits.
 pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = n as f64;
     let mut unit = 0;
-    while v >= 1024.0 && unit < UNITS.len() - 1 {
+    while v >= 1000.0 && unit < UNITS.len() - 1 {
         v /= 1024.0;
         unit += 1;
     }
@@ -17,7 +18,7 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
-/// A transfer rate in decimal units, as network rates are usually given: `0.8 MB/s`.
+/// A transfer rate in the same binary units as sizes, so a rate and a size compare: `0.8 MiB/s`.
 pub fn rate(bytes_per_sec: f64) -> String {
     let (value, unit) = rate_parts(bytes_per_sec);
     format!("{value} {unit}")
@@ -25,11 +26,11 @@ pub fn rate(bytes_per_sec: f64) -> String {
 
 /// [`rate`] split into the number and its unit, for a large number with a small unit beside it.
 pub fn rate_parts(bytes_per_sec: f64) -> (String, &'static str) {
-    const UNITS: [&str; 4] = ["B/s", "kB/s", "MB/s", "GB/s"];
+    const UNITS: [&str; 4] = ["B/s", "KiB/s", "MiB/s", "GiB/s"];
     let mut v = bytes_per_sec.max(0.0);
     let mut unit = 0;
     while v >= 1000.0 && unit < UNITS.len() - 1 {
-        v /= 1000.0;
+        v /= 1024.0;
         unit += 1;
     }
     let value = if unit == 0 || v >= 100.0 {
@@ -203,7 +204,9 @@ mod tests {
     #[test]
     fn memory() {
         assert_eq!(bytes(0), "0 B");
-        assert_eq!(bytes(1023), "1023 B");
+        assert_eq!(bytes(999), "999 B");
+        assert_eq!(bytes(1023), "1.0 KiB");
+        assert_eq!(bytes(1010 * 1024 * 1024), "1.0 GiB");
         assert_eq!(bytes(1536), "1.5 KiB");
         assert_eq!(bytes(412 * 1024 * 1024), "412 MiB");
         assert_eq!(bytes(3_328_599_654), "3.1 GiB");
@@ -215,9 +218,14 @@ mod tests {
         assert_eq!(rate(0.0), "0 B/s");
         assert_eq!(rate(-3.0), "0 B/s");
         assert_eq!(rate(999.0), "999 B/s");
-        assert_eq!(rate(12_400_000.0), "12.4 MB/s");
-        assert_eq!(rate(812_000.0), "812 kB/s");
-        assert_eq!(rate_parts(1_500_000_000.0), ("1.5".to_owned(), "GB/s"));
+        assert_eq!(rate(13_002_342.0), "12.4 MiB/s");
+        assert_eq!(rate(812.0 * 1024.0), "812 KiB/s");
+        // Up a unit at 1000, so never four digits.
+        assert_eq!(rate(1000.0), "1.0 KiB/s");
+        assert_eq!(
+            rate_parts(1.5 * 1024f64.powi(3)),
+            ("1.5".to_owned(), "GiB/s")
+        );
     }
 
     #[test]

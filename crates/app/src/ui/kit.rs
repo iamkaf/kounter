@@ -285,7 +285,7 @@ pub fn chart(
     let tick = |v: f32| match scale {
         Scale::Percent => format!("{v:.0}%"),
         Scale::Rate(_) if v == 0.0 => "0".to_owned(),
-        // Axis values are round: "15 MB/s", not "15.0 MB/s".
+        // Axis values are round: "15 MiB/s", not "15.0 MiB/s".
         Scale::Rate(_) => format::rate(f64::from(v)).replace(".0 ", " "),
     };
     // Each label centered on its grid line: the top one, the middle one and the baseline.
