@@ -570,9 +570,10 @@ pub(super) fn chip_frame(id: &'static str, text: &'static str, on: bool) -> Stat
         .cursor_pointer()
         .map(|d| {
             if on {
-                d.bg(alpha(accent(), 0.16))
+                // Tinted, outlined and lettered in the accent, so the choice reads at a glance.
+                d.bg(alpha(accent(), 0.24))
                     .text_color(hsla(link()))
-                    .border_color(alpha(accent(), 0.52))
+                    .border_color(hsla(accent()))
             } else {
                 d.text_color(hsla(TEXT_2))
                     .border_color(hsla(KBD_LINE))
