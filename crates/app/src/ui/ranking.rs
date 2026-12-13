@@ -21,6 +21,16 @@ pub(super) enum Rank {
 }
 
 impl Rank {
+    /// What a page ranks processes by.
+    pub(super) fn for_page(page: super::Page) -> Self {
+        match page {
+            super::Page::Gpu => Self::Gpu,
+            super::Page::Memory => Self::Memory,
+            super::Page::Disks => Self::Disk,
+            _ => Self::Cpu,
+        }
+    }
+
     pub(super) fn key(self) -> &'static str {
         match self {
             Self::Cpu => sort::CPU,

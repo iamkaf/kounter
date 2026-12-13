@@ -33,10 +33,15 @@ const WINDOW_SIZE: Size<Pixels> = size(px(1040.), px(740.));
 /// and resize band. The size a window opens at includes it; the minimum size doesn't.
 const SHADOW: Pixels = px(20.);
 
-pub fn window_options(cx: &App) -> WindowOptions {
-    let mut opening = size(
-        WINDOW_SIZE.width + SHADOW * 2.,
-        WINDOW_SIZE.height + SHADOW * 2.,
+/// Options for the main window, opening at `saved` (the size it was left at) if given.
+pub fn window_options(saved: Option<(f32, f32)>, cx: &App) -> WindowOptions {
+    let min = size(px(560.), px(500.));
+    let mut opening = saved.map_or(
+        size(
+            WINDOW_SIZE.width + SHADOW * 2.,
+            WINDOW_SIZE.height + SHADOW * 2.,
+        ),
+        |(w, h)| size(px(w).max(min.width), px(h).max(min.height)),
     );
     if let Some(display) = cx.primary_display() {
         let screen = display.bounds().size;
@@ -45,7 +50,7 @@ pub fn window_options(cx: &App) -> WindowOptions {
     }
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, opening, cx))),
-        window_min_size: Some(size(px(560.), px(500.))),
+        window_min_size: Some(min),
         app_id: Some(APP_ID.to_owned()),
         // The title bar holds the filter and draws its own window buttons.
         window_decorations: Some(WindowDecorations::Client),
@@ -107,7 +112,8 @@ pub fn run() {
             report("components ready");
             theme::init(cx);
             report("theme and fonts ready");
-            let opened = cx.open_window(window_options(cx), |window, cx| {
+            let saved = settings::Settings::load().window;
+            let opened = cx.open_window(window_options(saved, cx), |window, cx| {
                 report("window created");
                 let view = cx.new(|cx| ui::Kounter::new(window, cx));
                 root(view, window, cx)

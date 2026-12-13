@@ -104,11 +104,7 @@ impl Kounter {
             return;
         }
         self.settings.accent = accent;
-        if self.persist
-            && let Err(e) = self.settings.save()
-        {
-            eprintln!("kounter: could not save the settings: {e}");
-        }
+        self.save_settings();
         self.apply_accent(cx);
         cx.notify();
     }

@@ -1,5 +1,8 @@
 //! The app's own settings (`~/.config/kounter/app.conf`) and Plasma's accent color
 //! (`~/.config/kdeglobals`). The update rate belongs to the collector, which keeps it.
+//!
+//! Besides the accent, app.conf remembers where the window was left: its size, page, and the
+//! process list's view and sort. Those are kept by name, as the UI spells them.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -22,9 +25,16 @@ impl Accent {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Settings {
     pub accent: Accent,
+    /// The page last shown.
+    pub page: Option<String>,
+    /// The process list's view, and its sort column followed by `asc` or `desc`.
+    pub view: Option<String>,
+    pub sort: Option<String>,
+    /// The window's last size in logical pixels, as it opens (frame shadow included).
+    pub window: Option<(f32, f32)>,
 }
 
 fn config_dir() -> Option<PathBuf> {
@@ -49,14 +59,44 @@ impl Settings {
     pub fn parse(text: &str) -> Self {
         let mut s = Self::default();
         for (key, value) in pairs(text) {
-            if key == "accent" {
-                s.accent = match value {
-                    "system" => Accent::System,
-                    _ => Accent::Kounter,
-                };
+            let text = Some(value.to_owned()).filter(|v| !v.is_empty());
+            match key {
+                "accent" => {
+                    s.accent = match value {
+                        "system" => Accent::System,
+                        _ => Accent::Kounter,
+                    };
+                }
+                "page" => s.page = text,
+                "view" => s.view = text,
+                "sort" => s.sort = text,
+                "window" => {
+                    s.window = value.split_once('x').and_then(|(w, h)| {
+                        let (w, h) = (w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?);
+                        (w.is_finite() && h.is_finite() && w > 0. && h > 0.).then_some((w, h))
+                    });
+                }
+                _ => {}
             }
         }
         s
+    }
+
+    fn text(&self) -> String {
+        let mut text = format!("accent = {}\n", self.accent.key());
+        for (key, value) in [
+            ("page", &self.page),
+            ("view", &self.view),
+            ("sort", &self.sort),
+        ] {
+            if let Some(value) = value {
+                text += &format!("{key} = {value}\n");
+            }
+        }
+        if let Some((w, h)) = self.window {
+            text += &format!("window = {w:.0}x{h:.0}\n");
+        }
+        text
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -65,7 +105,7 @@ impl Settings {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("conf.tmp");
-        std::fs::write(&tmp, format!("accent = {}\n", self.accent.key()))?;
+        std::fs::write(&tmp, self.text())?;
         std::fs::rename(tmp, path)
     }
 }
@@ -160,5 +200,28 @@ mod tests {
             Accent::System
         );
         assert_eq!(Settings::parse("accent=nonsense").accent, Accent::Kounter);
+    }
+
+    #[test]
+    fn remembers_where_the_window_was_left() {
+        let s = Settings {
+            accent: Accent::System,
+            page: Some("disks".into()),
+            view: Some("flat".into()),
+            sort: Some("memory desc".into()),
+            window: Some((1080.4, 780.)),
+        };
+        let back = Settings::parse(&s.text());
+        assert_eq!(back.window, Some((1080., 780.)));
+        assert_eq!(
+            Settings {
+                window: s.window,
+                ..back
+            },
+            s
+        );
+        assert_eq!(Settings::parse("window = 0x700").window, None);
+        assert_eq!(Settings::parse("window = wide").window, None);
+        assert_eq!(Settings::parse("page =").page, None);
     }
 }

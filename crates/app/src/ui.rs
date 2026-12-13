@@ -10,6 +10,7 @@ mod processes;
 mod ranking;
 
 use crate::client::{self, Data, Processes, Status, Want};
+use crate::procs::{Sort, View};
 use crate::theme::*;
 use futures_util::future::{Either, select};
 use futures_util::{FutureExt as _, StreamExt as _};
@@ -18,7 +19,7 @@ use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Div, Entity, FocusHandle, Focusable as _,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, LineCap, LineJoin, ParentElement,
     PathBuilder, PathStyle, Render, SharedString, StatefulInteractiveElement, StrokeOptions,
-    Styled, Subscription, Task, WeakEntity, Window, canvas, div, point, px,
+    Styled, Subscription, Task, WeakEntity, Window, WindowBounds, canvas, div, point, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -46,6 +47,8 @@ const TICK_TIMEOUT: Duration = Duration::from_secs(6);
 const RETRY: Duration = Duration::from_secs(2);
 /// How long a call to the collector may take: past it, the collector counts as not answering.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a window size must hold before it is saved.
+const SIZE_SETTLES: Duration = Duration::from_secs(1);
 /// How often to look for a new Plasma accent.
 const ACCENT_POLL: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +75,17 @@ impl Page {
         Page::Network,
         Page::Sensors,
     ];
+
+    /// The name app.conf keeps it by. Settings isn't one to come back to.
+    fn key(self) -> Option<String> {
+        (self != Page::Settings).then(|| self.label().to_lowercase())
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.key().as_deref() == Some(key))
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -160,6 +174,7 @@ pub struct Kounter {
     feed: Option<Task<()>>,
     _set_tick: Option<Task<()>>,
     _accent: Option<Task<()>>,
+    _save_size: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -177,6 +192,7 @@ impl Kounter {
         }
         this.settings = crate::settings::Settings::load();
         this.persist = true;
+        this.restore_place(window, cx);
         this.follow(cx);
         this._subscriptions.push(cx.observe_window_visibility(
             window,
@@ -287,8 +303,62 @@ impl Kounter {
             feed: None,
             _set_tick: None,
             _accent: None,
+            _save_size: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Save the settings, unless this view is a test's or a screenshot's.
+    fn save_settings(&self) {
+        if self.persist
+            && let Err(e) = self.settings.save()
+        {
+            eprintln!("kounter: could not save the settings: {e}");
+        }
+    }
+
+    /// Come back to the page, process view and sort the window was left on, and keep them
+    /// (and the window's size) as they change.
+    fn restore_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = self.settings.page.as_deref().and_then(Page::from_key) {
+            self.page = page;
+            self.rank = Rank::for_page(page);
+        }
+        let view = self.settings.view.as_deref().and_then(View::from_key);
+        let sort = self.settings.sort.as_deref().and_then(Sort::from_key);
+        self.table.update(cx, |t, _| {
+            let opts = &mut t.delegate_mut().opts;
+            opts.view = view.unwrap_or(opts.view);
+            opts.sort = sort.unwrap_or(opts.sort);
+        });
+        self._subscriptions
+            .push(cx.observe(&self.table, |this, table, cx| {
+                let opts = &table.read(cx).delegate().opts;
+                let (view, sort) = (Some(opts.view.key().to_owned()), Some(opts.sort.key()));
+                if this.settings.view != view || this.settings.sort != sort {
+                    this.settings.view = view;
+                    this.settings.sort = sort;
+                    this.save_settings();
+                }
+            }));
+        // Resizing sends a stream of sizes: keep the one it stops at.
+        self._subscriptions
+            .push(cx.observe_window_bounds(window, |this, window, cx| {
+                let size = match window.window_bounds() {
+                    WindowBounds::Windowed(b) | WindowBounds::Maximized(b) => b.size,
+                    WindowBounds::Fullscreen(_) => return,
+                };
+                let size = Some((f32::from(size.width), f32::from(size.height)));
+                this._save_size = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SIZE_SETTLES).await;
+                    let _ = this.update(cx, |t, _| {
+                        if t.settings.window != size {
+                            t.settings.window = size;
+                            t.save_settings();
+                        }
+                    });
+                }));
+            }));
     }
 
     /// Show `name` as the machine's name in the title bar.
@@ -363,12 +433,11 @@ impl Kounter {
             self.history = overview::HistoryView::default();
             self.inspected = None;
             self._detail = None;
-            self.rank = match page {
-                Page::Gpu => Rank::Gpu,
-                Page::Memory => Rank::Memory,
-                Page::Disks => Rank::Disk,
-                _ => Rank::Cpu,
-            };
+            self.rank = Rank::for_page(page);
+            if let Some(key) = page.key() {
+                self.settings.page = Some(key);
+                self.save_settings();
+            }
             // Drop keyboard focus from the old page, especially its process filter.
             self.focus.focus(window, cx);
             self.processes.pending = None;

@@ -24,6 +24,19 @@ impl View {
             View::Apps => "Apps only",
         }
     }
+
+    /// The name app.conf keeps it by.
+    pub fn key(self) -> &'static str {
+        match self {
+            View::Tree => "tree",
+            View::Flat => "flat",
+            View::Apps => "apps",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.key() == key)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +95,28 @@ impl Column {
 pub struct Sort {
     pub column: Column,
     pub descending: bool,
+}
+
+impl Sort {
+    /// The name app.conf keeps it by: `memory desc`.
+    pub fn key(self) -> String {
+        let direction = if self.descending { "desc" } else { "asc" };
+        format!("{} {direction}", self.column.label().to_lowercase())
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        let (column, direction) = key.split_once(' ')?;
+        Some(Self {
+            column: Column::ALL
+                .into_iter()
+                .find(|c| c.label().eq_ignore_ascii_case(column))?,
+            descending: match direction {
+                "desc" => true,
+                "asc" => false,
+                _ => return None,
+            },
+        })
+    }
 }
 
 impl Default for Sort {
@@ -340,6 +375,21 @@ fn cmp_name(a: &str, b: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_and_sort_keys_read_back() {
+        for view in View::ALL {
+            assert_eq!(View::from_key(view.key()), Some(view));
+        }
+        for column in Column::ALL {
+            for descending in [false, true] {
+                let sort = Sort { column, descending };
+                assert_eq!(Sort::from_key(&sort.key()), Some(sort));
+            }
+        }
+        assert_eq!(Sort::from_key("cpu sideways"), None);
+        assert_eq!(View::from_key("Tree"), None);
+    }
 
     fn p(pid: u32, ppid: u32, name: &str, cpu: f64) -> ProcessInfo {
         ProcessInfo {
