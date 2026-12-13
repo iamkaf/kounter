@@ -242,8 +242,7 @@ impl Kounter {
 
     /// A view showing fixed `data`, for screenshots and tests.
     pub fn with_data(data: Data, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, command or PID…"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Name, command or PID…"));
         // SAFETY: getuid has no preconditions and cannot fail.
         let uid = unsafe { libc::getuid() };
         let table = cx.new(|cx| {
