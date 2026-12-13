@@ -59,9 +59,17 @@ QtObject {
     // GPU: share of video memory in use.
     readonly property real vramFraction: available && s.gpu_mem_total ? s.gpu_mem_used / s.gpu_mem_total : 0
     // Network: full is the fastest the collector has seen on this machine, so a full bar
-    // means "as fast as this connection goes". A collector too old to say counts 1 MB/s.
+    // means "as fast as this connection goes". On a log scale from 1 KiB/s, so browsing and
+    // a call show too, not only a download near the top speed. A collector too old to say
+    // counts 1 MB/s.
     function rateFraction(bytesPerSec, peak) {
-        return Math.min(Math.max((bytesPerSec || 0) / (peak || 1e6), 0), 1);
+        const floor = 1024;
+        const top = Math.max(peak || 1e6, floor * 10);
+        const v = bytesPerSec || 0;
+        if (v <= floor) {
+            return 0;
+        }
+        return Math.min(Math.log(v / floor) / Math.log(top / floor), 1);
     }
     readonly property real downFraction: available ? rateFraction(s.net_down, s.net_peak_down) : 0
     readonly property real upFraction: available ? rateFraction(s.net_up, s.net_peak_up) : 0
@@ -99,7 +107,8 @@ QtObject {
         case "memory":
             return Format.percent(fraction * 100);
         case "gpu":
-            return Format.percent(s.gpu);
+            // As the bar counts it, so the two agree while recording.
+            return Format.percent(fraction * 100);
         default: {
             const p = Format.rateParts(s.net_down);
             return "↓" + p[0] + " " + p[1];

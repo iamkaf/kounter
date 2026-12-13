@@ -1,7 +1,8 @@
 // Polls the Kounter collector over the session bus once per collector tick. On the panel only
-// `Summary()`, plus the per-thread load for CPU (and per core, for bars per core) and the
-// sparklines where the view draws them; the popup adds the history and top processes while
-// it is open.
+// `Summary()`, plus the per-thread load for CPU bars per thread (or per core, for bars per
+// core) and the sparklines where the view draws them; the popup adds the history, the threads
+// and top processes while it is open. While the collector doesn't answer, it asks less and
+// less often, up to every 30 seconds.
 import QtQuick
 import org.kde.plasma.workspace.dbus as DBus
 
@@ -24,8 +25,12 @@ Item {
     property var spark: []
     // Network only: upload, with `spark` the download.
     property var sparkUp: []
-    // Per-thread load, for CPU.
+    // Per-thread load, for CPU, while the view or the popup draws a bar per thread.
+    property bool wantThreads: true
     property var threads: []
+    // How many threads the CPU had at the last reply, kept while the collector is away so
+    // the panel view keeps its width.
+    property int knownThreads: 0
     // Per-core load, for CPU, while the view draws a bar per core.
     property bool wantCores: false
     property var cores: []
@@ -35,6 +40,8 @@ Item {
     property var topProcesses: []
 
     property int sparkPoints: 30
+    // Polls in a row that got no answer.
+    property int failures: 0
 
     readonly property string sparkMetric: ({ cpu: "cpu", memory: "mem", gpu: "gpu", network: "net_down" })[metric] || "cpu"
     readonly property string sortKey: ({ cpu: "cpu", memory: "memory", gpu: "gpu" })[metric] || ""
@@ -83,11 +90,20 @@ Item {
             root.summary = v;
             root.running = true;
             root.everReplied = true;
+            root.failures = 0;
+            if (v.cpu_threads) {
+                root.knownThreads = v.cpu_threads;
+            }
             root.polled();
         }, () => {
             root.running = false;
             root.summary = {};
+            root.failures += 1;
         });
+        if (failures > 0) {
+            // The last poll got no answer: Summary alone tells when the collector is back.
+            return;
+        }
         if (wantSpark) {
             const points = new DBus.uint32(sparkPoints);
             call("Sparkline", [new DBus.string(sparkMetric), points], v => root.spark = v, () => root.spark = []);
@@ -96,7 +112,9 @@ Item {
             }
         }
         if (metric === "cpu") {
-            call("PerThreadLoad", null, v => root.threads = v, () => root.threads = []);
+            if (wantThreads || detailed) {
+                call("PerThreadLoad", null, v => root.threads = v, () => root.threads = []);
+            }
             if (wantCores) {
                 // A collector older than 0.2 doesn't have it: the view falls back to threads.
                 call("PerCoreLoad", null, v => root.cores = v, () => root.cores = []);
@@ -131,7 +149,9 @@ Item {
     onMetricChanged: poll()
 
     Timer {
-        interval: Math.max(250, root.summary.tick_ms || 1000)
+        // Each tick while the collector answers; after that, 2, 4, 8… up to 30 seconds.
+        interval: root.failures === 0 ? Math.max(250, root.summary.tick_ms || 1000)
+            : Math.min(30000, 1000 * Math.pow(2, root.failures))
         running: true
         repeat: true
         triggeredOnStart: true

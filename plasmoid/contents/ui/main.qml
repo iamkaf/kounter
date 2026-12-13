@@ -20,6 +20,14 @@ PlasmoidItem {
         // The panel view draws lines only on vertical panels.
         wantSpark: Plasmoid.formFactor === PlasmaCore.Types.Vertical
         wantCores: root.metric === "cpu" && Plasmoid.configuration.cpuBars === "cores"
+        wantThreads: root.metric === "cpu" && Plasmoid.configuration.cpuBars === "threads"
+        // The panel keeps its width while the collector is away, even across restarts.
+        knownThreads: Plasmoid.configuration.knownThreads
+        onKnownThreadsChanged: {
+            if (knownThreads > 0 && knownThreads !== Plasmoid.configuration.knownThreads) {
+                Plasmoid.configuration.knownThreads = knownThreads;
+            }
+        }
     }
     MetricInfo {
         id: metricInfo

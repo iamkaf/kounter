@@ -32,5 +32,10 @@
     <entry name="countEncoder" type="Bool">
       <default>true</default>
     </entry>
+    <!-- Not shown in the settings: the CPU's thread count at the last reply, so the panel
+         keeps its width while the collector is away. -->
+    <entry name="knownThreads" type="Int">
+      <default>0</default>
+    </entry>
   </group>
 </kcfg>

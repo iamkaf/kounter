@@ -87,8 +87,8 @@ Item {
     TextMetrics { id: extraWidth; font: root.smallFont; text: "100°" }
     TextMetrics { id: downWidth; font: root.size === "small" ? root.numberFont : root.smallFont; text: "↓88.8" }
     TextMetrics { id: upWidth; font: root.smallFont; text: "↑88.8" }
-    TextMetrics { id: unitWidth; font: root.smallFont; text: "MB/s" }
-    TextMetrics { id: unitWidthG; font: root.smallFont; text: "GB/s" }
+    TextMetrics { id: unitWidth; font: root.smallFont; text: "MiB/s" }
+    TextMetrics { id: unitWidthG; font: root.smallFont; text: "GiB/s" }
 
     // The number; network shows both directions.
     component Value: Item {
@@ -108,7 +108,8 @@ Item {
                 color: Kirigami.Theme.textColor
             }
             Text {
-                visible: text !== "" && root.size !== "small"
+                // Not on a vertical panel, which has no room beside the number.
+                visible: text !== "" && root.size !== "small" && !valueItem.stacked
                 width: Math.max(Math.ceil(implicitWidth), Math.ceil(extraWidth.advanceWidth) + 1)
                 anchors.baseline: parent.children[0].baseline
                 text: root.info.extra
@@ -117,7 +118,7 @@ Item {
                 opacity: 0.65
             }
         }
-        // ↓12.4 ↑0.8 MB/s: the arrows' numbers stacked, the unit beside them.
+        // ↓12.4 ↑0.8 MiB/s: the arrows' numbers stacked, the unit beside them.
         Row {
             id: net
             visible: !num.visible
@@ -191,9 +192,11 @@ Item {
             // Per core once the collector has answered, per thread until then (or from a
             // collector too old to say). Before the first reply, empty bars as many as the
             // machine has threads.
+            // Without a reply, as many empty bars as the CPU had at the last one (or 4, if
+            // there never was one), so the panel doesn't reflow while the collector is away.
             values: root.cpuBars === "cores" && root.collector.cores.length > 0 ? root.collector.cores
                 : root.collector.threads.length > 0 ? root.collector.threads
-                : new Array(root.info.s.cpu_threads || 0).fill(0)
+                : new Array(root.info.s.cpu_threads || root.collector.knownThreads || 4).fill(0)
             color: root.info.liveColor
             track: Qt.alpha(Kirigami.Theme.textColor, 0.12)
             barHeight: glance.h
@@ -233,6 +236,8 @@ Item {
         anchors.centerIn: parent
         width: root.thickness - Kirigami.Units.smallSpacing * 2
         spacing: 2
+        // A narrow vertical panel: nothing spills into the neighbours.
+        clip: true
 
         Mini {
             Layout.alignment: Qt.AlignHCenter
