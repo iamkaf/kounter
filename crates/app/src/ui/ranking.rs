@@ -174,11 +174,18 @@ impl Kounter {
         let mut list: Vec<_> = source.iter().filter(|p| by.value(p) >= 0.).collect();
         list.sort_by(|a, b| by.value(b).total_cmp(&by.value(a)));
         list.truncate(TOP_ROWS as usize);
-        let peak = list.first().map_or(1., |p| by.value(p)).max(match by {
-            Rank::Cpu | Rank::Gpu => 10.,
-            Rank::Disk => 1e6,
-            Rank::Memory => 1.,
-        });
+        // A full bar is the whole machine (all of the CPU, the GPU or the memory), so a bar
+        // reads as a share of it, not as a share of the busiest process. Disk has no such
+        // top: its bars compare with the busiest, from 1 MB/s.
+        let mem_total = self.data.summary.as_ref().map_or(0, |s| s.mem_total);
+        let peak = match by {
+            Rank::Cpu | Rank::Gpu => 100.,
+            Rank::Memory if mem_total > 0 => mem_total as f64,
+            Rank::Memory | Rank::Disk => list
+                .first()
+                .map_or(1., |p| by.value(p))
+                .max(if by == Rank::Disk { 1e6 } else { 1. }),
+        };
         let rows = list.iter().map(|p| {
             let pid = p.pid;
             div()
