@@ -89,6 +89,58 @@ struct Watch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnknownSort;
 
+/// What [`Collector::process_detail`] leaves to be read without the collector's lock: the
+/// thread IDs and, for the user's own processes, PSS. Reading `smaps_rollup` walks every
+/// mapping and takes 10–20 ms on a large process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailExtras {
+    pub pid: u32,
+    pub start_time: u64,
+    /// The process is the user's, so its PSS can be read.
+    pub own: bool,
+}
+
+/// PSS changes slowly; reading it every tick would cost more than everything else the
+/// details pane needs.
+const PSS_FRESH: Duration = Duration::from_secs(5);
+
+/// The last PSS read, for one process at a time (the one whose details are open).
+#[derive(Debug, Default)]
+pub struct PssCache {
+    last: Option<((u32, u64), Instant, Option<u64>)>,
+}
+
+impl DetailExtras {
+    /// Add the thread IDs and PSS to `m`, reading PSS at most every [`PSS_FRESH`].
+    pub fn read(&self, cache: &mut PssCache, now: Instant, m: &mut HashMap<String, OwnedVariant>) {
+        let key = (self.pid, self.start_time);
+        if self.own {
+            let pss = match cache.last {
+                Some((k, at, pss)) if k == key && now.duration_since(at) < PSS_FRESH => pss,
+                _ => {
+                    let mut buf = Vec::new();
+                    let pss = read_into(&format!("/proc/{}/smaps_rollup", self.pid), &mut buf)
+                        .ok()
+                        .and_then(|()| parse::smaps_pss(&buf));
+                    cache.last = Some((key, now, pss));
+                    pss
+                }
+            };
+            if let Some(pss) = pss {
+                m.insert(detail::PSS.to_owned(), pss.into());
+            }
+        }
+        let tids: Vec<u32> = std::fs::read_dir(format!("/proc/{}/task", self.pid))
+            .map(|dir| {
+                dir.flatten()
+                    .filter_map(|e| e.file_name().to_str()?.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        m.insert(detail::TIDS.to_owned(), variant(tids));
+    }
+}
+
 /// A network interface as of the last sample.
 struct NetIf {
     name: Box<[u8]>,
@@ -944,9 +996,13 @@ impl Collector {
             .collect())
     }
 
-    /// More about one process, for `ProcessDetail`. Asking starts (or continues) its CPU
-    /// history and keeps processes scanned. `None` if there is no such process.
-    pub fn process_detail(&mut self, pid: u32) -> Option<HashMap<String, OwnedVariant>> {
+    /// More about one process, for `ProcessDetail`, except what [`DetailExtras::read`] adds.
+    /// Asking starts (or continues) its CPU history and keeps processes scanned. `None` if
+    /// there is no such process.
+    pub fn process_detail(
+        &mut self,
+        pid: u32,
+    ) -> Option<(HashMap<String, OwnedVariant>, DetailExtras)> {
         let now = Instant::now();
         self.process_demand = Some(now);
         if self.last_proc_scan.is_none() {
@@ -999,33 +1055,18 @@ impl Collector {
             put(detail::WRITE, p.write.into());
         }
         put(detail::CPU_HISTORY, variant(cpu_history));
-        let (uid, own) = (p.uid, !p.kernel_thread && p.uid == self.euid);
-
-        // Read on demand, for this one process.
-        if own {
-            set_path(&mut self.path, pid, "smaps_rollup");
-            if let Some(pss) = read_into(&self.path, &mut self.buf)
-                .ok()
-                .and_then(|()| parse::smaps_pss(&self.buf))
-            {
-                put(detail::PSS, pss.into());
-            }
-        }
-        set_path(&mut self.path, pid, "task");
-        let tids: Vec<u32> = std::fs::read_dir(&self.path)
-            .map(|dir| {
-                dir.flatten()
-                    .filter_map(|e| e.file_name().to_str()?.parse().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        put(detail::TIDS, variant(tids));
+        let uid = p.uid;
+        let extras = DetailExtras {
+            pid,
+            start_time: p.start_time,
+            own: !p.kernel_thread && p.uid == self.euid,
+        };
         let user = self
             .users
             .entry(uid)
             .or_insert_with(|| user_name(uid).unwrap_or_else(|| uid.to_string()));
         put(detail::USER, Str::from(user.clone()).into());
-        Some(m)
+        Some((m, extras))
     }
 
     /// Whole disks as of the last sample, by name. Disks without media (a card reader's empty
@@ -1864,7 +1905,9 @@ mod tests {
         assert!(c.processes(sort::GPU, "", 5).is_ok());
 
         // Detail of our own process: everything readable, and a history that grows per scan.
-        let d = c.process_detail(me).unwrap();
+        let (mut d, extras) = c.process_detail(me).unwrap();
+        let mut cache = PssCache::default();
+        extras.read(&mut cache, Instant::now(), &mut d);
         for key in [
             detail::NAME,
             detail::CMDLINE,
@@ -1880,7 +1923,7 @@ mod tests {
         let tids = Vec::<u32>::try_from(d[detail::TIDS].try_clone().unwrap()).unwrap();
         assert!(tids.contains(&me));
         let history = |c: &mut Collector| {
-            let d = c.process_detail(me).unwrap();
+            let (d, _) = c.process_detail(me).unwrap();
             Vec::<f64>::try_from(d[detail::CPU_HISTORY].try_clone().unwrap())
                 .unwrap()
                 .len()
@@ -1890,7 +1933,8 @@ mod tests {
         c.sample();
         assert_eq!(history(&mut c), 1);
         // PID 1 belongs to root: no I/O or PSS, but the rest is there.
-        if let Some(d) = c.process_detail(1) {
+        if let Some((mut d, extras)) = c.process_detail(1) {
+            extras.read(&mut cache, Instant::now(), &mut d);
             assert!(!d.contains_key(detail::READ) && !d.contains_key(detail::PSS));
             assert!(d.contains_key(detail::USER));
         }

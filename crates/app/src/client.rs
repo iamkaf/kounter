@@ -682,13 +682,13 @@ async fn page_extras(
         u.disks = Some(optional(proxy.disks().await)?);
     }
     if want.filesystems {
-        u.filesystems = Some(optional(proxy.filesystems().await)?);
+        u.filesystems = from_hardware(proxy.filesystems().await)?;
     }
     if want.interfaces {
         u.interfaces = Some(optional(proxy.interfaces().await)?);
     }
     if want.sensors {
-        u.sensors = Some(optional(proxy.sensors().await)?);
+        u.sensors = from_hardware(proxy.sensors().await)?;
     }
     Ok(())
 }
@@ -1071,7 +1071,18 @@ pub(crate) mod tests {
         r.push("a", 2.0);
         assert_eq!(r.single("a").map(|s| s.last(5)), Some(vec![1.0, 2.0]));
         assert!(r.begin(5));
-        assert!(r.single("a").is_none());
+        r.push("a", 5.0);
+        assert_eq!(r.single("a").map(|s| s.last(5)), Some(vec![5.0]));
+        // Readings that skip ticks while others go on (a page left and come back to) start
+        // over too, rather than join the old ones.
+        r.push_pair("d", 1.0, 1.0);
+        for seq in 6..9 {
+            assert!(r.begin(seq));
+            r.push("a", seq as f64);
+        }
+        r.push_pair("d", 8.0, 8.0);
+        assert_eq!(r.pair("d").map(|p| p.0.last(5)), Some(vec![8.0]));
+        assert_eq!(r.single("a").map(|s| s.len()), Some(4));
     }
 
     /// The error a reply named `name` turns into, converted the way zbus converts replies.

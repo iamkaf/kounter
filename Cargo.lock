@@ -3461,6 +3461,7 @@ name = "kounter-collector"
 version = "0.6.2"
 dependencies = [
  "criterion",
+ "futures-channel",
  "kounter-proto",
  "libc",
  "nvml-wrapper",
