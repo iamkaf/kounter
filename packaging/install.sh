@@ -8,7 +8,8 @@
 #   packaging/install.sh --uninstall      # (or --system --uninstall) remove it again
 #   KOUNTER_BIN=~/.cargo/bin packaging/install.sh   # binaries from `cargo install`
 #
-# Nothing is started or enabled; see the README for that.
+# Nothing new is started or enabled; see the README for that. Installing over a running
+# collector restarts it on the new binary, and --uninstall stops and disables it.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -53,9 +54,22 @@ $share/applications/$id.desktop
 $share/applications/$id.Tray.desktop
 $share/icons/hicolor/scalable/apps/$id.svg"
 
+# The user's own service manager, when this installs for the user running it (not into a
+# DESTDIR, as a package build does, and not system-wide, where every user has their own).
+user_systemd() {
+    [ -z "$dest" ] && ! $system && command -v systemctl > /dev/null \
+        && systemctl --user show-environment > /dev/null 2>&1
+}
+
 if $uninstall; then
+    if user_systemd; then
+        systemctl --user disable --now kounter-collector.service 2> /dev/null || :
+    fi
     for f in $files; do rm -f "$dest$f"; done
     rm -rf "$dest$plasmoid"
+    if user_systemd; then
+        systemctl --user daemon-reload || :
+    fi
     echo "Removed Kounter from $prefix."
     exit 0
 fi
@@ -83,4 +97,9 @@ mkdir -p "$dest$plasmoid"
 cp -r "$root/plasmoid/." "$dest$plasmoid/"
 find "$dest$plasmoid" -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
 
+if user_systemd; then
+    systemctl --user daemon-reload || :
+    # A collector already running keeps the old binary until restarted.
+    systemctl --user try-restart kounter-collector.service || :
+fi
 echo "Installed Kounter into $prefix."

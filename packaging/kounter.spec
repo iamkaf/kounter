@@ -80,6 +80,10 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/*.desktop
 %preun
 %systemd_user_preun kounter-collector.service
 
+%postun
+# Restart running collectors on the new binary after an upgrade.
+%systemd_user_postun_with_restart kounter-collector.service
+
 %files
 %license LICENSE-MIT LICENSE-APACHE
 %doc README.md

@@ -115,10 +115,11 @@ usually has.
 tar xf kounter-*-x86_64-linux.tar.gz
 cd kounter-*-x86_64-linux
 packaging/install.sh
-systemctl --user daemon-reload
 ```
 
-`--uninstall` removes it; `--system` installs into `/usr/local` (run it with `sudo`).
+Run it again from a newer archive to upgrade: it restarts a running collector on the new
+binary. `--uninstall` stops the collector and removes everything; `--system` installs into
+`/usr/local` (run it with `sudo`).
 
 ### From source
 
@@ -130,7 +131,6 @@ git clone https://github.com/iamkaf/kounter
 cd kounter
 cargo build --release --locked
 packaging/install.sh
-systemctl --user daemon-reload
 ```
 
 After a `cargo install`, run `KOUNTER_BIN=~/.cargo/bin packaging/install.sh` from a checkout
