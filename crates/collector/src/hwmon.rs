@@ -13,6 +13,8 @@ pub const HWMON: &str = "/sys/class/hwmon";
 /// How often the chips are looked for again, so ones that appear later (a USB device, a driver
 /// loaded by hand) show up. Walking the tree costs far more than reading the inputs.
 const REWALK: Duration = Duration::from_secs(60);
+/// The soonest to look for chips again after an input failed to read.
+const RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -197,25 +199,23 @@ impl Sensors {
     }
 
     /// Every input that reads a believable value right now. Looks for chips on the first call,
-    /// every minute after that, and whenever an input fails to read (its chip went away, or
-    /// its driver was reloaded under another hwmon number).
+    /// every minute after that, and when an input fails to read (its chip went away, or its
+    /// driver was reloaded under another hwmon number), though not more often than every
+    /// [`RETRY`]: some inputs always fail, and they shouldn't cost the others.
     pub fn read(&mut self, now: Instant) -> Vec<SensorInfo> {
-        let fresh = self.walked.is_none_or(|t| now.duration_since(t) >= REWALK);
-        if fresh {
+        if self.walked.is_none_or(|t| now.duration_since(t) >= REWALK) {
             self.walk(now);
         }
-        match self.read_inputs() {
-            Some(out) => out,
-            None if !fresh => {
-                self.walk(now);
-                self.read_inputs().unwrap_or_default()
-            }
-            None => Vec::new(),
+        let (out, failed) = self.read_inputs();
+        if failed && self.walked.is_some_and(|t| now.duration_since(t) >= RETRY) {
+            self.walk(now);
+            return self.read_inputs().0;
         }
+        out
     }
 
-    /// `None` if any input failed to read.
-    fn read_inputs(&mut self) -> Option<Vec<SensorInfo>> {
+    /// The inputs that read, and whether any failed to.
+    fn read_inputs(&mut self) -> (Vec<SensorInfo>, bool) {
         let mut out = Vec::with_capacity(self.inputs.len());
         let mut failed = false;
         for input in &mut self.inputs {
@@ -235,7 +235,7 @@ impl Sensors {
                 high: input.high,
             });
         }
-        (!failed).then_some(out)
+        (out, failed)
     }
 
     fn walk(&mut self, now: Instant) {
@@ -491,6 +491,14 @@ mod tests {
         assert_eq!(later.len(), 7);
         assert!(later.iter().all(|s| s.chip != "GPU (amdgpu)"));
         assert!(later.iter().any(|s| s.chip == "nct6798"));
+
+        // An input that fails to read (here a directory: EISDIR) costs only itself, before
+        // and after looking for chips again.
+        std::fs::create_dir_all(root.join("class/hwmon7/fan2_input")).unwrap();
+        let start = Instant::now() + REWALK * 2;
+        assert_eq!(sensors.read(start).len(), 7);
+        assert_eq!(sensors.read(start + Duration::from_secs(1)).len(), 7);
+        assert_eq!(sensors.read(start + RETRY).len(), 7);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
