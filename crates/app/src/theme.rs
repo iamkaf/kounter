@@ -81,6 +81,31 @@ pub const ACCENT_DISK: u32 = 0xF38EAE;
 pub const WARM: u32 = 0xFFC861;
 pub const HOT: u32 = 0xFF7A7A;
 pub const OK: u32 = 0x6EE7A8;
+
+/// Kounter's one rule for warnings, the panel widgets' too (see the README): how full
+/// something is (memory, a filesystem, 0 to 1) turns [`HOT`] from 90% and [`WARM`] from 80%.
+pub fn share_alert(frac: f64) -> Option<u32> {
+    if frac >= 0.9 {
+        Some(HOT)
+    } else if frac >= 0.8 {
+        Some(WARM)
+    } else {
+        None
+    }
+}
+
+/// A temperature turns [`HOT`] at the point its chip calls critical, or 85 °C when the chip
+/// names none (`high` negative), and [`WARM`] from 10 °C below that.
+pub fn temperature_alert(celsius: f64, high: f64) -> Option<u32> {
+    let limit = if high > 0.0 { high } else { 85.0 };
+    if celsius >= limit {
+        Some(HOT)
+    } else if celsius >= limit - 10.0 {
+        Some(WARM)
+    } else {
+        None
+    }
+}
 pub const DANGER_BG: u32 = 0x3A1E22;
 pub const DANGER_LINE: u32 = 0x5A2A30;
 pub const DANGER_TEXT: u32 = 0xFFC2C8;
@@ -166,6 +191,17 @@ pub fn init(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_rule_for_warnings() {
+        assert_eq!(share_alert(0.79), None);
+        assert_eq!(share_alert(0.8), Some(WARM));
+        assert_eq!(share_alert(0.9), Some(HOT));
+        assert_eq!(temperature_alert(74.0, -1.0), None);
+        assert_eq!(temperature_alert(75.0, -1.0), Some(WARM));
+        assert_eq!(temperature_alert(85.0, -1.0), Some(HOT));
+        assert_eq!(temperature_alert(85.0, 100.0), Some(WARM));
+    }
 
     #[test]
     fn link_is_a_lighter_accent() {

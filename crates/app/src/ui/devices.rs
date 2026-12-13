@@ -153,13 +153,7 @@ impl Kounter {
         let list = self.data.filesystems.as_deref().unwrap_or_default();
         let rows = list.iter().enumerate().map(|(i, fs)| {
             let used = fs.fullness() as f32;
-            let color = if used >= 0.95 {
-                HOT
-            } else if used >= 0.85 {
-                WARM
-            } else {
-                ACCENT_DISK
-            };
+            let color = share_alert(f64::from(used)).unwrap_or(ACCENT_DISK);
             let (first, rest) = match fs.mounts.split_first() {
                 Some((first, rest)) => (first.clone(), rest.join("  ")),
                 None => (fs.device.clone(), String::new()),
@@ -598,15 +592,7 @@ fn reading(s: &SensorInfo) -> (String, u32) {
         _ => format!("{v:.1}"),
     };
     let color = if s.kind == "temperature" {
-        // Without a limit from the chip, judge against 100 °C.
-        let high = if s.high > 0.0 { s.high } else { 100.0 };
-        if v >= high * 0.95 {
-            HOT
-        } else if v >= high * 0.8 {
-            WARM
-        } else {
-            SENSOR_OK
-        }
+        temperature_alert(v, s.high).unwrap_or(SENSOR_OK)
     } else {
         SENSOR_OK
     };
