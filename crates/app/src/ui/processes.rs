@@ -1103,9 +1103,7 @@ impl Kounter {
         let row = div().flex().flex_wrap().items_center().gap(px(6.));
         match self.pane() {
             Pane::Buttons => {
-                let lingering = self.processes.ended.is_some_and(|(p, start, at)| {
-                    p == pid && Some(start) == d.start_time && at.elapsed() >= GRACE
-                });
+                let lingering = self.lingering(d);
                 let stopped = d.stopped();
                 row.child(
                     button("suspend", if stopped { "Resume" } else { "Suspend" }).on_click(
@@ -1215,6 +1213,13 @@ impl Kounter {
         }
     }
 
+    /// Whether `d` was sent "End" a while ago and hasn't quit: the next step is Force quit.
+    fn lingering(&self, d: &Detail) -> bool {
+        self.processes.ended.is_some_and(|(p, start, at)| {
+            p == d.pid && Some(start) == d.start_time && at.elapsed() >= GRACE
+        })
+    }
+
     pub fn pane(&self) -> Pane {
         match self.processes.pending {
             None => Pane::Buttons,
@@ -1306,7 +1311,10 @@ impl Kounter {
             return false;
         };
         match (key, self.pane()) {
-            ("delete", Pane::Buttons) if d.uid == self.uid => self.ask_end(false, cx),
+            ("delete", Pane::Buttons) if d.uid == self.uid => {
+                let kill = self.lingering(d);
+                self.ask_end(kill, cx);
+            }
             ("enter", Pane::ConfirmEnd | Pane::ConfirmKill) => self.confirm(cx),
             ("escape", pane) if pane != Pane::Buttons => self.processes.pending = None,
             _ => return false,

@@ -424,6 +424,33 @@ fn delete_and_enter_end_the_selected_process(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn delete_escalates_to_force_quit_when_end_is_ignored(cx: &mut TestAppContext) {
+    // A shell that ignores SIGTERM, so "End" leaves it running.
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "trap '' TERM; while :; do sleep 1; done"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let me = process(child.id(), 1, "sh", 0.0);
+    let (view, cx) = open_processes(cx, vec![me.clone()]);
+    click(cx, &format!("process {}", me.pid));
+    view.update(cx, |v, cx| v.show(vec![me.clone()], Some(detail(&me)), cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("delete enter");
+    std::thread::sleep(std::time::Duration::from_millis(3100));
+    view.update(cx, |v, cx| v.show(vec![me.clone()], Some(detail(&me)), cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("delete");
+    assert_eq!(cx.read(|cx| view.read(cx).pane()), Pane::ConfirmKill);
+    cx.simulate_keystrokes("enter");
+    let status = child.wait().unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGKILL)
+    );
+}
+
+#[gpui::test]
 fn compare_history_and_inspect_without_leaving_overview(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     let proc = process(33, 1, "editor", 11.);
