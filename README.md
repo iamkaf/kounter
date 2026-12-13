@@ -69,15 +69,20 @@ Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
   - **Network:** each interface's traffic, totals and addresses.
   - **Sensors** groups readings by chip. Filter by temperature, fan speed, power,
     voltage or current to compare devices.
-- **Processes** has tree, flat and per-app views. Click a column heading to sort,
+
+  Move across any graph to read it at that instant.
+- **Processes** has tree, flat and per-app views; the per-app view totals each app's
+  processes. Find one by name, command line or PID. Click a column heading to sort,
   then click again to reverse the order. Select a row for details, priority, suspend
-  and end-process actions. Press Escape to return to the list.
+  and end-process actions; suspending asks first, and a process that ignores **End**
+  can be force quit. Press Escape to return to the list.
 - **Panel widgets you can read from across the room:** one per metric, all solid bars, in
   the color you choose. Click one for a minute of history and the busiest processes.
 - **Tray icons:** for desktops without Plasma's panel.
 - **NVIDIA GPUs:** load, video memory, encoder, temperature, power, clock, fan, and each
   process's share of the card.
 - **Settings:** an update rate from 250 ms to 5 s, and Kounter's blue or Plasma's accent color.
+  Kounter opens at the size, page and process sort you left it at.
 
 ![The Processes screen](.github/screenshots/processes.png)
 
@@ -89,9 +94,12 @@ Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
 
 ![The panel widgets: a bar per CPU thread, memory and swap, GPU load and VRAM, network down and up](.github/widgets.png)
 
-The GPU's load counts its video encoder, so recording and streaming show. A full network bar
-is the fastest your connection has gone. Each widget stays in its own color and turns red
-only past a threshold: CPU or memory over 90%, or the GPU over 85 °C.
+The GPU's load counts its video encoder, so recording and streaming show. The network bar is
+on a log scale from 1 KiB/s to the fastest your connection has gone, so a trickle still shows
+and a full bar is your best. Each widget stays in its own color and turns red only past a
+threshold: CPU or memory over 90%, or the GPU over 85 °C.
+
+Sizes and rates are in binary units everywhere: KiB, MiB/s, GiB.
 
 ## Install
 

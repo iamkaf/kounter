@@ -159,7 +159,8 @@ window, the pointer off the table so rows update, 30 s.
   this size the D-Bus round trip doesn't show in the app's CPU use, so a binary socket for
   the app alone isn't needed.
 - `ProcessDetail` reads `smaps_rollup` and lists `/proc/[pid]/task` for the one process asked
-  about, once a tick. The 60 s CPU history is kept only for processes asked about in the last
+  about, once a tick. (Since 0.6.3 `smaps_rollup` is read at most every 5 s per process; see
+  [0.6.3](#063-2026-12-12).) The 60 s CPU history is kept only for processes asked about in the last
   10 s, and dropped when they exit.
 - A process's app comes from its cgroup (`app-<id>-<random>.scope` or `app-<id>@….service`),
   read when the collector first sees the process and again on every scan for its first five
@@ -199,7 +200,9 @@ driver the collector carries on without GPU keys). Driver 615.71.09, RTX 4070 Ti
 
 The widget polls `Summary()` and one `Sparkline()` (two for network) per collector tick, and
 only while its popup is open also `History()`, `PerThreadLoad()` and `Processes(…, 3)`. It
-never makes the collector scan processes while it sits on the panel.
+never makes the collector scan processes while it sits on the panel. (Since 0.6.3 a CPU widget
+with per-thread bars also asks `PerThreadLoad()` each tick, and a widget whose collector
+stopped answering asks only `Summary()`, backing off to once every 30 s.)
 
 | What | Measured |
 |---|---|
@@ -416,6 +419,33 @@ Processes took 0.59 ms longer at the median. Its individual runs ranged from
 10.38 to 10.73 ms on 0.5.0 and from 10.36 to 13.71 ms on 0.6.0. This comparison
 measures UI thread wall time. It excludes startup, GPU presentation, image
 encoding and the live collector. No live Plasma CPU measurement was taken.
+
+## 0.6.3 (2026-12-12)
+
+Changes that affect cost, from the 11 Dec audit. None was measured again for this release; the
+numbers above are from before them.
+
+- **Slow reads off the bus thread.** zbus answers every method on one thread, so a slow
+  `Sensors()` (an NVMe or DDR5 sensor waiting on hardware, see above) or `Filesystems()` (a
+  hung network mount's `statvfs`) held up every other call, `Summary()` included.
+  `Sensors()`, `Filesystems()` and `ProcessDetail()` now run on a thread of their own. If a
+  sensor or filesystem read takes longer than 3 s, its caller gets an error, and later calls
+  fail at once until the stuck read returns, so a dead mount costs one blocked thread, not
+  one per tick. The app shows no sensors or filesystems for that while.
+- **PSS cached.** `smaps_rollup` walks the process's whole address space, the costliest read
+  in `ProcessDetail()` for a big process. Its PSS is now kept for 5 s per process
+  (keyed by PID and start time), so a selected process costs one walk every five ticks at
+  the 1 s rate, not one a tick.
+- **Sensors keep reading.** An input that fails (a chip asleep, an input that never reads) no
+  longer drops the readings that worked; the tree is walked again at most every 5 s.
+- **Widget.** The CPU widget asks `PerThreadLoad()` only for per-thread bars or the open
+  popup. After a failed `Summary()` it asks for nothing else, waiting 2, 4, 8… up to 30 s
+  between tries, instead of five calls a tick to a collector that isn't there.
+- **App.** Ticks that arrive while a fetch is still running are dropped together and followed
+  by one fetch, rather than one queued fetch each, so a slow fetch can't leave the app
+  behind.
+- **Re-timing history.** Changing the update rate re-times the hour of history to the new
+  rate (taking each slot's peak) instead of cutting it, so the graphs keep their span.
 
 ## Measuring a live window off the desktop
 
