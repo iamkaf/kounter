@@ -512,7 +512,7 @@ pub fn duo(a: (u32, Vec<f32>), b: (u32, Vec<f32>), slots: usize, floor: f32, hei
 
 /// Cards in two columns, each card going to the shorter one; `weight` is a card's rough height.
 pub fn two_columns(mut cards: Vec<(usize, Div)>, window: &gpui::Window) -> Div {
-    if window.viewport_size().width < px(880.) {
+    if super::content_width(window) < px(880.) {
         return div()
             .flex()
             .flex_col()

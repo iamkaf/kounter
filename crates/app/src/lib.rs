@@ -144,6 +144,8 @@ gpui_kit_assets::icon_assets!(
     Icons,
     [
         ListTree,
+        LayoutDashboard,
+        ListFilter,
         Play,
         Pause,
         Gpu,

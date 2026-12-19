@@ -59,7 +59,7 @@ def wait_for(child, log, pattern):
 
 def select_page(display, page, restore=None):
     # Xvfb starts with the pointer over the centered window. Send Ctrl+N,
-    # then move the pointer off the window so the process order isn't held.
+    # then move the pointer off the window to exclude hover effects.
     x11 = c.CDLL("libX11.so.6")
     xtest = c.CDLL("libXtst.so.6")
     x11.XOpenDisplay.restype = c.c_void_p

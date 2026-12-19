@@ -634,7 +634,7 @@ fn state_pill(state: &str) -> Div {
 
 /// Disconnected and virtual interfaces, one row each.
 fn other_interfaces(list: &[&InterfaceInfo], window: &gpui::Window) -> impl IntoElement {
-    let narrow = window.viewport_size().width < px(820.);
+    let narrow = super::content_width(window) < px(820.);
     let header = ["Interface", "Kind", "Down", "Up", "Received", "Sent"];
     let cell = |i: usize| {
         let d = div().px(px(12.)).min_w_0();

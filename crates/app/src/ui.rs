@@ -41,6 +41,12 @@ pub mod processes_pane {
 
 const TOP_ROWS: u32 = 16;
 const SIDE_BY_SIDE: f32 = 940.;
+/// The shadow on a floating window occupies part of the viewport.
+fn content_width(window: &Window) -> gpui::Pixels {
+    let pad = gpui_component::window_paddings(window);
+    window.viewport_size().width - pad.left - pad.right
+}
+
 /// How long to wait for a Tick before asking the collector directly.
 const TICK_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long to wait before trying again to reach a collector that didn't answer.
@@ -159,6 +165,7 @@ pub struct Kounter {
     uid: u32,
     table: Entity<TableState<ProcessTable>>,
     processes: ProcessesState,
+    list_paused: bool,
     /// Set once the feed reaches the collector, for requests between ticks.
     proxy: Option<KounterProxy<'static>>,
     settings: crate::settings::Settings,
@@ -266,7 +273,11 @@ impl Kounter {
             }),
             cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
                 // The collector filters: fetch the list for the new filter now.
+                if matches!(event, InputEvent::Focus | InputEvent::Blur) {
+                    cx.notify();
+                }
                 if matches!(event, InputEvent::Change) {
+                    this.list_paused = false;
                     if this.page == Page::Processes && this.selected_process(cx).is_some() {
                         this.close_details(cx);
                     }
@@ -291,6 +302,7 @@ impl Kounter {
             uid,
             table,
             processes: ProcessesState::new(),
+            list_paused: false,
             proxy: None,
             settings: crate::settings::Settings::default(),
             persist: false,
@@ -428,6 +440,7 @@ impl Kounter {
         }
         if self.page != page {
             self.page = page;
+            self.list_paused = false;
             self.ranking_open = false;
             self.history = overview::HistoryView::default();
             self.inspected = None;
@@ -481,6 +494,7 @@ impl Kounter {
         let has_processes = update.has_processes();
         let restarted = self.data.apply(update);
         if restarted {
+            self.list_paused = false;
             self.history = overview::HistoryView::default();
             // Discard any pending replies from the previous collector.
             self._page = None;
@@ -505,7 +519,7 @@ impl Kounter {
     /// Hand the latest list to the process table.
     fn show_processes(&mut self, cx: &mut Context<Self>) {
         self.check_confirmation(cx);
-        if self.page != Page::Processes || self.data.status != Status::Running {
+        if self.page != Page::Processes || self.list_paused || self.data.status != Status::Running {
             return;
         }
         // Fetched before the filter last changed: the list for the new one is on its way.
@@ -516,6 +530,9 @@ impl Kounter {
         // top-N query on the other pages.
         let list = std::mem::take(&mut self.data.processes);
         self.table.update(cx, |t, cx| {
+            if t.delegate().filter != self.data.processes_filter {
+                t.scroll_to_row(0, cx);
+            }
             t.delegate_mut()
                 .set_processes(list, &self.data.processes_filter);
             reselect(t, cx);
@@ -604,6 +621,17 @@ impl Kounter {
         }
     }
 
+    fn find_process(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.go(Page::Processes, window, cx);
+        if self.selected_process(cx).is_some() {
+            self.close_details(cx);
+        }
+        self.filter.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // `/` jumps to the filter, unless the filter already has the keyboard.
         let key = event.keystroke.key.as_str();
@@ -618,7 +646,7 @@ impl Kounter {
             cx.stop_propagation();
             return;
         }
-        if key == "escape" && self.ranking_open && window.viewport_size().width < px(SIDE_BY_SIDE) {
+        if key == "escape" && self.ranking_open && content_width(window) < px(SIDE_BY_SIDE) {
             self.ranking_open = false;
             cx.notify();
             cx.stop_propagation();
@@ -634,8 +662,7 @@ impl Kounter {
             cx.stop_propagation();
         }
         if key == "/" || (event.keystroke.modifiers.control && key == "f") {
-            self.go(Page::Processes, window, cx);
-            self.filter.update(cx, |f, cx| f.focus(window, cx));
+            self.find_process(window, cx);
             cx.stop_propagation();
         }
     }
@@ -795,7 +822,7 @@ impl Kounter {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Kounter"),
             )
-            .when(window.viewport_size().width >= px(800.), |d| {
+            .when(content_width(window) >= px(800.), |d| {
                 d.child(
                     div()
                         .text_size(px(12.))
@@ -805,18 +832,33 @@ impl Kounter {
                         .child(self.hostname.clone()),
                 )
             });
+        let focused = self.filter_focused(window, cx);
+        let search_width = px(if content_width(window) >= px(780.) {
+            280.
+        } else {
+            232.
+        });
+        let shortcut = || {
+            div()
+                .text_size(px(12.))
+                .px(px(5.))
+                .rounded(px(4.))
+                .bg(hsla(SURFACE_2))
+                .text_color(hsla(MUTED))
+                .child("/")
+        };
         let filter = if self.page == Page::Processes {
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .w(px(232.))
+                .w(search_width)
                 .h(px(26.))
                 .px(px(10.))
                 .mr(px(12.))
-                .bg(hsla(SURFACE))
+                .bg(hsla(BG))
                 .border_1()
-                .border_color(hsla(LINE))
+                .border_color(hsla(if focused { accent() } else { KBD_LINE }))
                 .rounded(CONTROL_RADIUS)
                 .child(
                     Icon::new(IconName::Search)
@@ -831,6 +873,10 @@ impl Kounter {
                             .aria_label("Filter processes"),
                     ),
                 )
+                .when(
+                    !focused && self.filter.read(cx).value().is_empty() && search_width > px(240.),
+                    |d| d.child(shortcut()),
+                )
         } else {
             div().mr(px(12.)).child(
                 div()
@@ -839,7 +885,7 @@ impl Kounter {
                     .role(gpui::Role::Button)
                     .aria_label("Find a process")
                     .h(px(26.))
-                    .w(px(232.))
+                    .w(search_width)
                     .flex()
                     .items_center()
                     .gap(px(9.))
@@ -856,11 +902,11 @@ impl Kounter {
                         window.prevent_default()
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.go(Page::Processes, window, cx);
-                        this.filter.update(cx, |f, cx| f.focus(window, cx));
+                        this.find_process(window, cx);
                     }))
                     .child(Icon::new(IconName::Search).with_size(px(14.)))
-                    .child(div().flex_1().child("Find a process")),
+                    .child(div().flex_1().child("Find a process"))
+                    .child(shortcut()),
             )
         };
         TitleBar::new()
@@ -872,7 +918,8 @@ impl Kounter {
     }
 
     fn navigation(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let small = window.viewport_size().width < px(700.);
+        let width = content_width(window);
+        let small = width < px(780.);
         let tab = |page: Page, cx: &mut Context<Self>| {
             let active = page == self.page;
             div()
@@ -884,20 +931,20 @@ impl Kounter {
                 .flex()
                 .items_center()
                 .justify_center()
-                .h_full()
-                .px(px(if small { 8. } else { 16. }))
-                .border_b_2()
-                .border_color(if active {
-                    hsla(accent())
-                } else {
-                    gpui::transparent_black()
-                })
+                .h(px(32.))
+                .gap(px(7.))
+                .px(px(if small { 7. } else { 12. }))
+                .rounded(CONTROL_RADIUS)
+                .when(active, |d| d.bg(alpha(accent(), 0.14)))
                 .text_size(px(14.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(hsla(if active { link() } else { TEXT_2 }))
                 .cursor_pointer()
                 .hover(|s| s.bg(hsla(SURFACE_2)).text_color(hsla(TEXT)))
                 .on_click(cx.listener(move |this, _, window, cx| this.go(page, window, cx)))
+                .when(!small && page != Page::Settings, |d| {
+                    d.child(Icon::new(page.icon()).with_size(px(16.)))
+                })
                 .when(page != Page::Settings, |d| d.child(page.label()))
                 .when(page == Page::Settings, |d| {
                     d.child(Icon::new(page.icon()).with_size(px(17.)))
@@ -908,8 +955,9 @@ impl Kounter {
         let hardware = Page::ALL[2..].contains(&self.page);
         let active = self.page;
         div()
-            .h(px(46.))
-            .px(px(8.))
+            .h(px(48.))
+            .gap(px(if small { 1. } else { 4. }))
+            .px(px(if small { 4. } else { 10. }))
             .flex_none()
             .flex()
             .items_center()
@@ -920,20 +968,21 @@ impl Kounter {
             .child(tab(Page::Processes, cx))
             .child(
                 div()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .border_b_2()
-                    .border_color(if hardware {
-                        hsla(accent())
-                    } else {
-                        gpui::transparent_black()
-                    })
+                    .rounded(CONTROL_RADIUS)
+                    .when(hardware, |d| d.bg(alpha(accent(), 0.14)))
                     .debug_selector(|| "hardware menu".into())
                     .child(
                         Button::new("hardware")
                             .ghost()
-                            .label("Hardware")
+                            .when(!small, |b| {
+                                b.icon(Icon::new(if hardware {
+                                    active.icon()
+                                } else {
+                                    Lucide::Cpu
+                                }))
+                            })
+                            .label(if hardware { active.label() } else { "Hardware" })
+                            .accessibility_label("Hardware")
                             .dropdown_caret(true)
                             .dropdown_menu(move |mut menu, window, _| {
                                 for &page in &Page::ALL[2..] {
@@ -960,8 +1009,8 @@ impl Kounter {
             .when(
                 self.page == Page::Processes
                     && (self.selected_process(cx).is_none()
-                        || window.viewport_size().width >= px(processes::INLINE_INSPECTOR)),
-                |d| d.child(self.process_controls(small, cx)),
+                        || content_width(window) >= px(processes::INLINE_INSPECTOR)),
+                |d| d.child(self.process_controls(width, cx)),
             )
             .child(tab(Page::Settings, cx))
     }
@@ -1002,7 +1051,7 @@ impl Kounter {
 
 impl Render for Kounter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if window.viewport_size().width >= px(SIDE_BY_SIDE) {
+        if content_width(window) >= px(SIDE_BY_SIDE) {
             self.ranking_open = false;
         } else if self.inspected.is_some() {
             self.ranking_open = true;
@@ -1011,7 +1060,7 @@ impl Render for Kounter {
             self.page,
             Page::Overview | Page::Cpu | Page::Memory | Page::Gpu | Page::Disks
         );
-        let narrow = has_ranking && window.viewport_size().width < px(SIDE_BY_SIDE);
+        let narrow = has_ranking && content_width(window) < px(SIDE_BY_SIDE);
         let stale =
             matches!(self.data.status, Status::Unavailable(_)) && self.data.summary.is_some();
         crate::graph::set_newest(self.data.last_seq().unwrap_or(0));
@@ -1065,8 +1114,21 @@ impl Render for Kounter {
             }))
             // Before the table, so it can't take these keys for itself.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.page == Page::Processes && this.filter_focused(window, cx) {
+                    if event.keystroke.key == "f" && event.keystroke.modifiers.control {
+                        this.find_process(window, cx);
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "escape" {
+                        this.filter
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        this.focus.focus(window, cx);
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "enter" && this.open_first_match(window, cx) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if (this.page == Page::Processes || this.inspected.is_some())
-                    && !this.filter_focused(window, cx)
                     && this.processes_key(event.keystroke.key.as_str(), cx)
                 {
                     cx.stop_propagation();

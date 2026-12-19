@@ -83,7 +83,7 @@ impl Kounter {
         let slots = samples(THREAD_HISTORY_SECS, d.last_tick().unwrap_or(1000));
         let n = d.threads.len();
         let columns = match n {
-            _ if window.viewport_size().width < px(1050.) => 4,
+            _ if super::content_width(window) < px(1050.) => 4,
             0..=8 => 4,
             9..=24 => 6,
             _ => 8,

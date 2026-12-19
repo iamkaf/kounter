@@ -15,13 +15,13 @@ pub enum View {
 }
 
 impl View {
-    pub const ALL: [View; 3] = [View::Tree, View::Flat, View::Apps];
+    pub const ALL: [View; 3] = [View::Flat, View::Tree, View::Apps];
 
     pub fn label(self) -> &'static str {
         match self {
             View::Tree => "Tree",
             View::Flat => "Flat",
-            View::Apps => "Apps only",
+            View::Apps => "Apps",
         }
     }
 
@@ -77,18 +77,6 @@ impl Column {
     pub fn descending_first(self) -> bool {
         !matches!(self, Column::Name | Column::Pid)
     }
-
-    fn value(self, p: &ProcessInfo) -> f64 {
-        match self {
-            Column::Name => 0.0,
-            Column::Pid => f64::from(p.pid),
-            Column::Cpu => p.cpu,
-            Column::Memory => p.memory as f64,
-            Column::Gpu => p.gpu,
-            Column::Disk => p.disk,
-            Column::Threads => f64::from(p.threads),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,9 +126,10 @@ pub struct Options {
     /// Only processes owned by `uid`.
     pub mine_only: bool,
     pub uid: u32,
-    /// Parents whose children show. A filter in effect shows every match, so it opens all.
+    /// Parents opened in the unfiltered tree.
     pub expanded: HashSet<u32>,
-    pub expand_all: bool,
+    /// A search opens all branches except those collapsed during that search.
+    pub collapsed_in_search: Option<HashSet<u32>>,
 }
 
 /// One line of the table.
@@ -206,20 +195,41 @@ pub fn rows(procs: &[ProcessInfo], opts: &Options) -> Vec<Row> {
         .filter(|p| !opts.mine_only || p.uid == opts.uid)
         .filter(|p| opts.view != View::Apps || !p.app.is_empty())
         .collect();
-    let by_pid: HashMap<u32, &ProcessInfo> = shown.iter().map(|p| (p.pid, *p)).collect();
-    let cmp = |a: &ProcessInfo, b: &ProcessInfo, va: f64, vb: f64| {
-        let o = match opts.sort.column {
+    // Only app roots display totals. Elsewhere each row sorts by its own readings.
+    let mut totals = HashMap::new();
+    let cmp = |a: &ProcessInfo, b: &ProcessInfo, totals: &HashMap<u32, Total>| {
+        let usage = |p: &ProcessInfo| totals.get(&p.pid).copied().unwrap_or_else(|| Total::of(p));
+        let (x, y) = (usage(a), usage(b));
+        let order = match opts.sort.column {
             Column::Name => cmp_name(&a.name, &b.name),
-            _ => va.total_cmp(&vb),
+            Column::Pid => a.pid.cmp(&b.pid),
+            Column::Cpu => x.cpu.total_cmp(&y.cpu),
+            Column::Memory => x.memory.cmp(&y.memory),
+            Column::Threads => x.threads.cmp(&y.threads),
+            col @ (Column::Gpu | Column::Disk) => {
+                let (v, w) = if col == Column::Gpu {
+                    (x.gpu, y.gpu)
+                } else {
+                    (x.disk, y.disk)
+                };
+                // Unknown readings go last in both directions.
+                if (v < 0.) != (w < 0.) {
+                    return (v < 0.).cmp(&(w < 0.));
+                }
+                v.total_cmp(&w)
+            }
         };
-        let o = if opts.sort.descending { o.reverse() } else { o };
-        o.then(a.pid.cmp(&b.pid))
+        let order = if opts.sort.descending {
+            order.reverse()
+        } else {
+            order
+        };
+        order.then(a.pid.cmp(&b.pid))
     };
 
     if opts.view == View::Flat {
         let mut flat = shown;
-        let col = opts.sort.column;
-        flat.sort_by(|a, b| cmp(a, b, col.value(a), col.value(b)));
+        flat.sort_by(|a, b| cmp(a, b, &totals));
         return flat
             .into_iter()
             .map(|p| Row {
@@ -232,6 +242,7 @@ pub fn rows(procs: &[ProcessInfo], opts: &Options) -> Vec<Row> {
             .collect();
     }
 
+    let by_pid: HashMap<u32, &ProcessInfo> = shown.iter().map(|p| (p.pid, *p)).collect();
     let parent_of = |p: &ProcessInfo| -> Option<u32> {
         let parent = by_pid.get(&p.ppid)?;
         if parent.pid == p.pid || is_manager(parent) {
@@ -245,23 +256,6 @@ pub fn rows(procs: &[ProcessInfo], opts: &Options) -> Vec<Row> {
     };
     let mut parent: HashMap<u32, Option<u32>> =
         shown.iter().map(|p| (p.pid, parent_of(p))).collect();
-    // In the apps view, one row per app: an app's other top processes (started apart, or
-    // left behind by a parent that exited) go under its oldest.
-    if opts.view == View::Apps {
-        let mut leaders: HashMap<&str, u32> = HashMap::new();
-        for p in &shown {
-            if parent[&p.pid].is_none() {
-                let leader = leaders.entry(&p.app).or_insert(p.pid);
-                *leader = (*leader).min(p.pid);
-            }
-        }
-        for p in &shown {
-            let leader = leaders[&*p.app];
-            if parent[&p.pid].is_none() && leader != p.pid {
-                parent.insert(p.pid, Some(leader));
-            }
-        }
-    }
     // A PID reused mid-scan can make a loop with no way up to a root; cut it, so its
     // processes still show.
     for p in &shown {
@@ -277,6 +271,27 @@ pub fn rows(procs: &[ProcessInfo], opts: &Options) -> Vec<Row> {
             }
         }
     }
+    // In the apps view, one row per app: an app's other top processes (started apart, or
+    // left behind by a parent that exited) go under its lowest PID.
+    if opts.view == View::Apps {
+        let mut leaders: HashMap<&str, u32> = HashMap::new();
+        for p in &shown {
+            if parent[&p.pid].is_none() {
+                let leader = leaders.entry(&p.app).or_insert(p.pid);
+                *leader = (*leader).min(p.pid);
+            }
+        }
+        for p in &shown {
+            let leader = leaders[&*p.app];
+            totals
+                .entry(leader)
+                .and_modify(|t| t.add(p))
+                .or_insert_with(|| Total::of(p));
+            if parent[&p.pid].is_none() && leader != p.pid {
+                parent.insert(p.pid, Some(leader));
+            }
+        }
+    }
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut roots = Vec::new();
     for p in &shown {
@@ -286,40 +301,7 @@ pub fn rows(procs: &[ProcessInfo], opts: &Options) -> Vec<Row> {
         }
     }
 
-    // Siblings sort by their whole subtree, so a quiet parent of a busy child rises with it.
-    let col = opts.sort.column;
-    let mut totals: HashMap<u32, f64> = HashMap::with_capacity(shown.len());
-    fn total(
-        pid: u32,
-        col: Column,
-        by_pid: &HashMap<u32, &ProcessInfo>,
-        children: &HashMap<u32, Vec<u32>>,
-        totals: &mut HashMap<u32, f64>,
-        depth: usize,
-    ) -> f64 {
-        if let Some(&t) = totals.get(&pid) {
-            return t;
-        }
-        let own = by_pid.get(&pid).map_or(0.0, |p| col.value(p));
-        let mut t = own;
-        // Name and PID don't add up; a cycle (from a PID reused mid-scan) must end.
-        if !matches!(col, Column::Name | Column::Pid) && depth < 256 {
-            for &c in children.get(&pid).map_or(&[][..], |v| v) {
-                t += total(c, col, by_pid, children, totals, depth + 1).max(0.0);
-            }
-        }
-        totals.insert(pid, t);
-        t
-    }
-    for p in &shown {
-        total(p.pid, col, &by_pid, &children, &mut totals, 0);
-    }
-    let order = |a: &u32, b: &u32| -> Ordering {
-        match (by_pid.get(a), by_pid.get(b)) {
-            (Some(pa), Some(pb)) => cmp(pa, pb, totals[a], totals[b]),
-            _ => a.cmp(b),
-        }
-    };
+    let order = |a: &u32, b: &u32| cmp(by_pid[a], by_pid[b], &totals);
     roots.sort_by(order);
     for list in children.values_mut() {
         list.sort_by(order);
@@ -333,31 +315,17 @@ pub fn rows(procs: &[ProcessInfo], opts: &Options) -> Vec<Row> {
             continue;
         }
         let kids = children.get(&pid).map_or(&[][..], |v| v);
-        let expanded = !kids.is_empty() && (opts.expand_all || opts.expanded.contains(&pid));
-        let total = (opts.view == View::Apps && depth == 0).then(|| {
-            let mut total = Total {
-                gpu: -1.0,
-                disk: -1.0,
-                ..Total::default()
+        let expanded = !kids.is_empty()
+            && match &opts.collapsed_in_search {
+                Some(collapsed) => !collapsed.contains(&pid),
+                None => opts.expanded.contains(&pid),
             };
-            let mut todo = vec![pid];
-            let mut counted = HashSet::new();
-            while let Some(at) = todo.pop() {
-                if counted.insert(at)
-                    && let Some(p) = by_pid.get(&at)
-                {
-                    total.add(p);
-                    todo.extend(children.get(&at).map_or(&[][..], |v| v));
-                }
-            }
-            total
-        });
         out.push(Row {
             pid,
             depth,
             children: kids.len() as u32,
             expanded,
-            total,
+            total: totals.get(&pid).copied(),
         });
         if expanded {
             stack.extend(kids.iter().rev().map(|&c| (c, depth + 1)));
@@ -415,7 +383,7 @@ mod tests {
             mine_only: false,
             uid: 1000,
             expanded: HashSet::new(),
-            expand_all: false,
+            collapsed_in_search: None,
         }
     }
 
@@ -444,10 +412,10 @@ mod tests {
     #[test]
     fn tree_lifts_children_of_service_managers() {
         let rows = rows(&machine(), &opts(View::Tree));
-        // firefox's subtree (4.2%) outranks plasmashell (2.0%); children start collapsed.
-        assert_eq!(pids(&rows), vec![30, 20, 2, 1, 10]);
-        assert_eq!(rows[0].children, 2);
-        assert!(!rows[0].expanded);
+        // Firefox's busy children aren't part of its own displayed CPU reading.
+        assert_eq!(pids(&rows), vec![20, 30, 1, 2, 10]);
+        assert_eq!(rows[1].children, 2);
+        assert!(!rows[1].expanded);
     }
 
     #[test]
@@ -455,9 +423,9 @@ mod tests {
         let mut o = opts(View::Tree);
         o.expanded.insert(30);
         let rows = rows(&machine(), &o);
-        assert_eq!(pids(&rows[..3]), vec![30, 31, 32]);
-        assert_eq!(rows[1].depth, 1);
-        assert!(rows[0].expanded);
+        assert_eq!(pids(&rows[..4]), vec![20, 30, 31, 32]);
+        assert_eq!(rows[2].depth, 1);
+        assert!(rows[1].expanded);
     }
 
     #[test]
@@ -481,7 +449,7 @@ mod tests {
         }
         procs[4].app = "org.kde.plasmashell".into();
         let mut o = opts(View::Apps);
-        o.expand_all = true;
+        o.collapsed_in_search = Some(HashSet::new());
         let rows = rows(&procs, &o);
         assert_eq!(pids(&rows), vec![30, 31, 32, 20]);
         let total = rows[0].total.unwrap();
@@ -512,6 +480,42 @@ mod tests {
     }
 
     #[test]
+    fn grouped_sort_uses_the_same_gpu_and_disk_totals_as_the_rows() {
+        let mut procs = machine();
+        procs[4].app = "shell".into();
+        procs[4].gpu = 0.75;
+        procs[4].disk = 0.75;
+        procs[5].app = "browser".into();
+        procs[5].disk = -1.;
+        procs[6].app = "browser".into();
+        procs[6].gpu = 1.;
+        procs[6].disk = 1.;
+        procs[7].app = "other".into();
+        procs[7].disk = -1.;
+        let mut o = opts(View::Apps);
+        for column in [Column::Gpu, Column::Disk] {
+            o.sort = Sort {
+                column,
+                descending: true,
+            };
+            assert_eq!(pids(&rows(&procs, &o)), vec![30, 20, 32]);
+            o.sort.descending = false;
+            assert_eq!(pids(&rows(&procs, &o)), vec![20, 30, 32]);
+        }
+    }
+
+    #[test]
+    fn app_without_a_root_survives_a_parent_cycle() {
+        let mut procs = vec![p(5, 6, "a", 1.0), p(6, 5, "b", 1.0)];
+        for p in &mut procs {
+            p.app = "same".into();
+        }
+        let rows = rows(&procs, &opts(View::Apps));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total.unwrap().cpu, 2.);
+    }
+
+    #[test]
     fn filters() {
         let mut o = opts(View::Flat);
         o.mine_only = true;
@@ -529,7 +533,7 @@ mod tests {
     fn survives_a_cycle() {
         let procs = vec![p(5, 6, "a", 1.0), p(6, 5, "b", 1.0)];
         let mut o = opts(View::Tree);
-        o.expand_all = true;
+        o.collapsed_in_search = Some(HashSet::new());
         let mut shown = pids(&rows(&procs, &o));
         shown.sort();
         assert_eq!(shown, vec![5, 6]);

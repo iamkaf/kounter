@@ -200,8 +200,10 @@ impl Kounter {
         let d = self.history.frozen.as_deref().unwrap_or(&self.data);
         crate::graph::set_newest(d.last_seq().unwrap_or(0));
         let paused = self.history.frozen.is_some();
-        let compact = window.viewport_size().height < px(760.);
-        let short = window.viewport_size().height < px(570.);
+        let pad = gpui_component::window_paddings(window);
+        let height = window.viewport_size().height - pad.top - pad.bottom;
+        let compact = height < px(760.);
+        let short = height < px(570.);
         let s = d.summary.as_ref();
         let slots = d.samples(self.range.seconds()).max(2);
         let offset = self
@@ -209,7 +211,7 @@ impl Kounter {
             .cursor
             .or(self.history.pinned)
             .map(|i| i.min(slots - 1));
-        let label_width = if window.viewport_size().width < px(800.) {
+        let label_width = if super::content_width(window) < px(800.) {
             138.
         } else {
             164.
@@ -505,7 +507,7 @@ impl Kounter {
             .size_full()
             .flex()
             .flex_col()
-            .px(px(if window.viewport_size().width < px(700.) {
+            .px(px(if super::content_width(window) < px(700.) {
                 16.
             } else {
                 24.

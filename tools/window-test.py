@@ -286,7 +286,7 @@ def processes_tests(app, coll):
             child.wait()
         os.unlink(sleeper)
     if "--measure" in sys.argv:
-        # Off the table, so its rows keep updating.
+        # Off the table to exclude hover effects.
         move_to(f["x"] + 600, f["y"] + TITLE_Y)
         pump(2000)
         a0, c0 = cpu_seconds(app.pid), cpu_seconds(coll.pid)

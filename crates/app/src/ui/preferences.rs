@@ -153,7 +153,8 @@ fn shortcuts() -> gpui::Div {
         [
             ("Ctrl + 1–8", "Switch pages"),
             ("/  or  Ctrl + F", "Find a process"),
-            ("Space", "Pause or resume"),
+            ("Space", "Pause or resume graphs or the process list"),
+            ("Enter", "Open the first search result or confirm an action"),
             ("Delete", "End process…"),
             ("Escape", "Back or cancel"),
         ]

@@ -97,11 +97,8 @@ def main():
         wt.move_to(154, 58)  # Processes tab
         wt.click()
         time.sleep(1)
-        wt.move_to(800, 58)  # Open the process view menu.
+        wt.move_to(642, 58)  # Flat in the 960 px toolbar, as in System Monitor.
         wt.click()
-        wt.key("down")
-        wt.key("down")
-        wt.key("enter")  # Flat, as in System Monitor.
         wt.move_to(300, 17)  # Kounter's title bar, over neither list
         time.sleep(2)
 

@@ -10,12 +10,14 @@ use crate::procs::{self, Column as Col, Options, Row, Sort, Total, View};
 use crate::theme::*;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    App, ClickEvent, Context, Div, Focusable as _, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName, Sizable as _, Size};
 use kounter_proto::ProcessInfo;
 use std::collections::{HashMap, HashSet};
@@ -27,29 +29,20 @@ const ROW_HEIGHT: f32 = 34.;
 /// The details pane's width.
 const PANE_WIDTH: f32 = 338.;
 pub(super) const INLINE_INSPECTOR: f32 = 890.;
-const COMPACT_COLUMNS: &[Col] = &[Col::Name, Col::Cpu, Col::Memory, Col::Gpu, Col::Disk];
 
 /// The rows of the process table, and how they're laid out.
 pub struct ProcessTable {
     /// The latest list, as the collector sent it.
     list: Vec<ProcessInfo>,
     /// The filter `list` was fetched with.
-    filter: String,
-    /// Live rows index the list. Only held rows that disappeared need a copy.
+    pub(super) filter: String,
     by_pid: HashMap<u32, usize>,
-    exited: HashMap<u32, ProcessInfo>,
     rows: Vec<Row>,
     pub(super) opts: Options,
-    /// Keep the rows in place (the pointer is over the table).
-    hold: bool,
     pub(super) selected: Option<u32>,
     /// A list has arrived at least once.
     loaded: bool,
-    /// The name column takes what the others leave.
-    name_width: f32,
-    columns: &'static [Col],
-    /// Extra width per resource column for inline usage bars.
-    bar_width: f32,
+    layout: ColumnLayout,
     peaks: [f64; 4],
 }
 
@@ -59,87 +52,66 @@ impl ProcessTable {
             list: Vec::new(),
             filter: String::new(),
             by_pid: HashMap::new(),
-            exited: HashMap::new(),
             rows: Vec::new(),
             opts: Options {
-                view: View::Tree,
+                view: View::Flat,
                 sort: Sort::default(),
                 gpu_only: false,
                 mine_only: false,
                 uid,
                 expanded: HashSet::new(),
-                expand_all: false,
+                collapsed_in_search: None,
             },
-            hold: false,
             selected: None,
             loaded: false,
-            name_width: column_width(Col::Name),
-            columns: &Col::ALL,
-            bar_width: 0.,
-            peaks: [1.; 4],
+            layout: ColumnLayout::new(INLINE_INSPECTOR, Col::Cpu),
+            peaks: [0.; 4],
         }
     }
 
     /// Take a new list, fetched with `filter`.
     pub fn set_processes(&mut self, list: Vec<ProcessInfo>, filter: &str) {
         self.loaded = true;
-        // A list for another filter replaces the rows: nothing to hold still or carry over.
-        let hold = self.hold && filter == self.filter;
         if filter != self.filter {
             self.filter = filter.to_owned();
             // A filter shows every match, wherever it sits in the tree.
-            self.opts.expand_all = !filter.is_empty();
+            self.opts.collapsed_in_search = (!filter.is_empty()).then(HashSet::new);
         }
-        let by_pid: HashMap<u32, usize> =
-            list.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
-        let mut exited = HashMap::new();
-        if hold {
-            for row in &self.rows {
-                if !by_pid.contains_key(&row.pid)
-                    && let Some(mut gone) = self
-                        .exited
-                        .remove(&row.pid)
-                        .or_else(|| self.process(row.pid).cloned())
-                {
-                    gone.state = b'X';
-                    gone.cpu = 0.0;
-                    exited.insert(row.pid, gone);
-                }
-            }
-        }
-        self.by_pid = by_pid;
-        self.exited = exited;
+        self.by_pid = list.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
         self.list = list;
-        // Holding still is for rows the pointer is over; with none yet, take the first list.
-        if !hold || self.rows.is_empty() {
-            self.relayout();
-        }
+        self.relayout();
     }
 
     pub fn relayout(&mut self) {
         self.rows = procs::rows(&self.list, &self.opts);
-        // The bars' full width: the largest of what the rows show (an app's total, in the
-        // apps view).
-        self.peaks = [10., 1., 10., 1e6];
-        let totals = self.rows.iter().filter_map(|r| r.total);
-        for t in self.list.iter().map(Total::of).chain(totals) {
-            for (peak, value) in self
-                .peaks
+        // Compare against rows actually shown, including app totals. A filtered-out
+        // process or a collapsed child mustn't flatten every bar on screen.
+        let mut peaks = [0_f64; 4];
+        for (_, _, t) in (0..self.rows.len()).filter_map(|i| self.usage(i)) {
+            for (peak, value) in peaks
                 .iter_mut()
                 .zip([t.cpu, t.memory as f64, t.gpu, t.disk])
             {
                 *peak = peak.max(value);
             }
         }
+        self.peaks = peaks;
     }
 
-    pub fn set_hold(&mut self, hold: bool) {
-        if self.hold != hold {
-            self.hold = hold;
-            if !hold {
-                self.exited.clear();
-                self.relayout();
+    fn empty_message(&self) -> &'static str {
+        let filtered = !self.filter.is_empty() || self.opts.mine_only;
+        if !self.loaded {
+            "Waiting for the collector…"
+        } else if self.opts.view == View::Apps {
+            if filtered || self.opts.gpu_only {
+                "No matching desktop applications."
+            } else {
+                "No desktop applications are running."
             }
+        } else if self.opts.gpu_only && !filtered {
+            "No processes are using a GPU the collector can read."
+        } else {
+            "No matching processes."
         }
     }
 
@@ -152,15 +124,17 @@ impl ProcessTable {
     }
 
     pub fn process(&self, pid: u32) -> Option<&ProcessInfo> {
-        self.by_pid
-            .get(&pid)
-            .map(|&i| &self.list[i])
-            .or_else(|| self.exited.get(&pid))
+        self.by_pid.get(&pid).map(|&i| &self.list[i])
     }
 
     fn toggle(&mut self, pid: u32) {
-        if !self.opts.expanded.remove(&pid) {
-            self.opts.expanded.insert(pid);
+        let toggled = self
+            .opts
+            .collapsed_in_search
+            .as_mut()
+            .unwrap_or(&mut self.opts.expanded);
+        if !toggled.remove(&pid) {
+            toggled.insert(pid);
         }
         self.relayout();
     }
@@ -180,7 +154,7 @@ impl ProcessTable {
 fn refresh_rows(table: &mut TableState<ProcessTable>, cx: &mut Context<TableState<ProcessTable>>) {
     table.delegate_mut().relayout();
     reselect(table, cx);
-    cx.notify();
+    table.scroll_to_row(0, cx);
 }
 
 /// Point the table's selection at the selected process's row, wherever it is now.
@@ -200,21 +174,79 @@ pub(super) fn reselect(
     }
 }
 
-fn column_width(c: Col) -> f32 {
+fn min_width(c: Col) -> f32 {
     match c {
-        Col::Name => 120.,
-        Col::Pid => 68.,
-        Col::Cpu => 68.,
+        Col::Name => 100.,
+        Col::Pid => 76.,
+        Col::Cpu => 72.,
         Col::Memory => 86.,
         Col::Gpu => 62.,
-        Col::Disk => 92.,
-        Col::Threads => 80.,
+        Col::Disk => 100.,
+        Col::Threads => 82.,
+    }
+}
+
+#[derive(PartialEq)]
+struct ColumnLayout {
+    columns: &'static [Col],
+    name_width: f32,
+    extra: f32,
+}
+
+impl ColumnLayout {
+    fn new(available: f32, sort: Col) -> Self {
+        // Keep the active sort visible when opening the inspector or narrowing the window.
+        let columns: &[Col] = if available >= 660. {
+            &Col::ALL
+        } else if sort == Col::Threads {
+            &[
+                Col::Name,
+                Col::Cpu,
+                Col::Memory,
+                Col::Gpu,
+                Col::Disk,
+                Col::Threads,
+            ]
+        } else {
+            &Col::ALL[..6]
+        };
+        // Leave room for the scrollbar and frame. Share spare space among numeric
+        // columns, with twice as much going to the name and half to PID and threads.
+        let budget = (available - 16.).floor();
+        let numeric: f32 = columns[1..].iter().copied().map(min_width).sum();
+        let free = budget - numeric;
+        let extra = ((free - 180.) / 7.).floor().clamp(0., 120.);
+        let mut layout = Self {
+            columns,
+            name_width: 0.,
+            extra,
+        };
+        let used: f32 = columns[1..].iter().map(|&c| layout.width(c)).sum();
+        layout.name_width = (budget - used).max(min_width(Col::Name));
+        layout
+    }
+
+    fn width(&self, c: Col) -> f32 {
+        match c {
+            Col::Name => self.name_width,
+            Col::Pid | Col::Threads => min_width(c) + (self.extra / 2.).floor(),
+            _ => min_width(c) + self.extra,
+        }
+    }
+}
+
+fn column_color(c: Col) -> u32 {
+    match c {
+        Col::Memory => ACCENT_MEMORY,
+        Col::Gpu => ACCENT_GPU,
+        Col::Disk => ACCENT_DISK,
+        _ => accent(),
     }
 }
 
 impl TableDelegate for ProcessTable {
     fn columns_count(&self, _: &App) -> usize {
-        self.columns.len()
+        self.layout.columns.len()
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -222,19 +254,10 @@ impl TableDelegate for ProcessTable {
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
-        let c = self.columns[col_ix];
-        let width = match c {
-            Col::Name => self.name_width,
-            Col::Cpu | Col::Memory | Col::Disk | Col::Gpu => column_width(c) + self.bar_width,
-            Col::Pid | Col::Threads => column_width(c),
-        };
+        let c = self.layout.columns[col_ix];
         Column::new(c.label(), c.label())
-            .width(px(width))
-            .min_width(px(if c == Col::Name {
-                column_width(Col::Name)
-            } else {
-                56.
-            }))
+            .width(px(self.layout.width(c)))
+            .min_width(px(min_width(c)))
             .p_0()
     }
 
@@ -246,7 +269,7 @@ impl TableDelegate for ProcessTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let column = self.columns[col_ix];
+        let column = self.layout.columns[col_ix];
         let sort = self.opts.sort;
         let active = sort.column == column;
         let direction = if sort.descending {
@@ -269,13 +292,30 @@ impl TableDelegate for ProcessTable {
             .items_center()
             .gap(px(3.))
             .when(column != Col::Name, |d| d.flex_row_reverse())
-            .pl(px(if column == Col::Name { 20. } else { 3. }))
-            .pr(px(5.))
+            .pl(px(if column == Col::Name { 20. } else { 4. }))
+            .pr(px(8.))
             .cursor_pointer()
             .hover(|d| d.bg(hsla(SURFACE_2)).text_color(hsla(TEXT)))
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(hsla(if active { TEXT } else { MUTED }))
+            .text_color(hsla(MUTED))
+            .when(active, |d| {
+                let color = column_color(column);
+                d.bg(alpha(color, 0.10))
+                    .text_color(hsla(mix(color, 0xFFFFFF, 0.35)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(
+                        matches!(column, Col::Cpu | Col::Gpu | Col::Memory | Col::Disk),
+                        |d| {
+                            d.tooltip(|w, cx| {
+                                Tooltip::new(
+                                    "Bars compare usage with the highest value in this list.",
+                                )
+                                .build(w, cx)
+                            })
+                        },
+                    )
+            })
             .child(column.label())
             .when(active, |d| {
                 d.child(
@@ -325,18 +365,17 @@ impl TableDelegate for ProcessTable {
         let Some((&row, p, t)) = self.usage(row_ix) else {
             return div().into_any_element();
         };
-        let exited = p.state == b'X';
         let cell = div()
             .size_full()
             .flex()
             .items_center()
-            .px(px(6.))
-            .text_size(px(13.))
-            .when(exited, |d| d.opacity(0.45));
+            .px(px(8.))
+            .text_size(px(13.));
         let number = |d: Div| d.justify_end().whitespace_nowrap();
-        match self.columns[col_ix] {
+        match self.layout.columns[col_ix] {
             Col::Name => {
-                let indent = 4. + f32::from(row.depth) * 20.;
+                // Always leave the disclosure and some of the name within reach.
+                let indent = (f32::from(row.depth) * 16.).min(self.layout.name_width - 100.);
                 let pid = row.pid;
                 let disclosure = div()
                     .id(("toggle", pid))
@@ -372,6 +411,7 @@ impl TableDelegate for ProcessTable {
                     });
                 let app = (self.opts.view == View::Apps && row.depth == 0 && !p.app.is_empty())
                     .then(|| p.app.clone());
+                let name = SharedString::from(p.name.clone());
                 cell.pl(px(indent))
                     .font_features(super::kit::words())
                     .gap(px(4.))
@@ -387,7 +427,11 @@ impl TableDelegate for ProcessTable {
                                     d.text_color(hsla(TEXT_2))
                                 }
                             })
-                            .child(p.name.clone()),
+                            .id(("process-name", pid))
+                            .child(name.clone())
+                            .tooltip(move |w, cx| {
+                                Tooltip::new(format!("{name} · PID {pid}")).build(w, cx)
+                            }),
                     )
                     .when_some(app, |d, app| {
                         d.child(
@@ -400,7 +444,6 @@ impl TableDelegate for ProcessTable {
                                 .child(app),
                         )
                     })
-                    .when(exited, |d| d.child(label("exited")))
                     .into_any_element()
             }
             Col::Pid => number(cell)
@@ -408,13 +451,12 @@ impl TableDelegate for ProcessTable {
                 .child(p.pid.to_string())
                 .into_any_element(),
             c @ (Col::Cpu | Col::Memory | Col::Gpu | Col::Disk) => {
-                let (index, value, color, text) = match c {
-                    Col::Cpu => (0, t.cpu, accent(), format::percent(t.cpu)),
-                    Col::Memory => (1, t.memory as f64, ACCENT_MEMORY, format::bytes(t.memory)),
+                let (index, value, text) = match c {
+                    Col::Cpu => (0, t.cpu, format::percent(t.cpu)),
+                    Col::Memory => (1, t.memory as f64, format::bytes(t.memory)),
                     Col::Gpu => (
                         2,
                         t.gpu,
-                        ACCENT_GPU,
                         if t.gpu < 0. {
                             DASH.to_owned()
                         } else {
@@ -424,8 +466,7 @@ impl TableDelegate for ProcessTable {
                     Col::Disk => (
                         3,
                         t.disk,
-                        ACCENT_DISK,
-                        if t.disk <= 0. {
+                        if t.disk < 0. {
                             DASH.to_owned()
                         } else {
                             format::rate(t.disk)
@@ -433,18 +474,25 @@ impl TableDelegate for ProcessTable {
                     ),
                     _ => unreachable!(),
                 };
-                let share = (value / self.peaks[index]).clamp(0., 1.) as f32;
-                let cell = number(cell).when(value < 0., |d| d.text_color(hsla(MUTED)));
-                if self.bar_width > 0. && self.opts.sort.column == c {
-                    cell.when(value > 0., |d| {
-                        d.justify_between()
-                            .child(super::kit::meter(share, color, 4.).w(px(self.bar_width)))
+                number(cell)
+                    .when(value < 0. || (c == Col::Disk && value == 0.), |d| {
+                        d.text_color(hsla(MUTED))
+                    })
+                    .when(self.opts.sort.column == c && value > 0., |d| {
+                        let share = (value / self.peaks[index]) as f32;
+                        d.relative().font_weight(FontWeight::MEDIUM).child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top(px(4.))
+                                .bottom(px(4.))
+                                .w(gpui::relative(share))
+                                .rounded_l(px(3.))
+                                .bg(alpha(column_color(c), 0.22)),
+                        )
                     })
                     .child(text)
                     .into_any_element()
-                } else {
-                    cell.child(text).into_any_element()
-                }
             }
             Col::Threads => number(cell)
                 .text_color(hsla(MUTED))
@@ -457,13 +505,14 @@ impl TableDelegate for ProcessTable {
         let Some((_, p, t)) = self.usage(row_ix) else {
             return String::new();
         };
-        match self.columns[col_ix] {
+        match self.layout.columns[col_ix] {
             Col::Name => p.name.clone(),
             Col::Pid => p.pid.to_string(),
             Col::Cpu => format::percent(t.cpu),
             Col::Memory => format::bytes(t.memory),
             Col::Gpu if t.gpu < 0.0 => String::new(),
             Col::Gpu => format!("{:.0}%", t.gpu),
+            Col::Disk if t.disk < 0. => String::new(),
             Col::Disk => format::rate(t.disk),
             Col::Threads => t.threads.to_string(),
         }
@@ -474,21 +523,12 @@ impl TableDelegate for ProcessTable {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let text = if !self.loaded {
-            "Waiting for the collector…"
-        } else if self.opts.gpu_only {
-            "No process has the GPU open, or there is no GPU the collector can read."
-        } else if self.opts.view == View::Apps {
-            "No desktop applications are running."
-        } else {
-            "No matching processes."
-        };
         div()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .child(label(text))
+            .child(label(self.empty_message()))
     }
 }
 
@@ -662,7 +702,7 @@ impl Kounter {
             table.opts.mine_only = false;
             table.opts.gpu_only = false;
             table.selected = None;
-            table.set_hold(false);
+            table.relayout();
             t.clear_selection(cx);
             t.refresh(cx);
         });
@@ -671,29 +711,15 @@ impl Kounter {
 
     /// Give the name column whatever width the window leaves it.
     fn fit_columns(&self, window: &Window, cx: &mut Context<Self>) {
-        let mut available = f32::from(window.viewport_size().width);
+        let mut available = f32::from(super::content_width(window));
         if available >= INLINE_INSPECTOR && self.selected_process(cx).is_some() {
             available -= PANE_WIDTH;
         }
-        let columns = if available < 700. {
-            COMPACT_COLUMNS
-        } else {
-            &Col::ALL
-        };
-        let others: f32 = columns.iter().skip(1).map(|&c| column_width(c)).sum();
-        let free = available - others - 14.;
-        let bar_width = if free >= 365. {
-            ((free - 245.) / 5.).floor().min(155.)
-        } else {
-            0.
-        };
-        let width = (free - bar_width * 4.).max(column_width(Col::Name)).floor();
         let table = self.table.read(cx).delegate();
-        if table.name_width != width || table.bar_width != bar_width || table.columns != columns {
+        let layout = ColumnLayout::new(available, table.opts.sort.column);
+        if table.layout != layout {
             self.table.update(cx, |t, cx| {
-                t.delegate_mut().columns = columns;
-                t.delegate_mut().name_width = width;
-                t.delegate_mut().bar_width = bar_width;
+                t.delegate_mut().layout = layout;
                 t.refresh(cx);
             });
         }
@@ -707,101 +733,203 @@ impl Kounter {
         cx.notify();
     }
 
-    pub(super) fn process_controls(&self, small: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn open_first_match(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let table = self.table.read(cx).delegate();
+        // Never open a result for an earlier query while the collector is catching up.
+        if table.filter != self.filter_text(cx) || table.rows.is_empty() {
+            return false;
+        }
+        self.table.update(cx, |t, cx| {
+            t.focus_handle(cx).focus(window, cx);
+            t.set_selected_row(0, cx);
+            t.scroll_to_row(0, cx);
+        });
+        true
+    }
+
+    fn toggle_list(&mut self, cx: &mut Context<Self>) {
+        let table = self.table.read(cx).delegate();
+        if !self.list_paused && (!table.loaded || table.filter != self.filter_text(cx)) {
+            return;
+        }
+        self.list_paused = !self.list_paused;
+        if !self.list_paused {
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn process_controls(&self, width: gpui::Pixels, cx: &mut Context<Self>) -> Div {
+        let small = width < px(780.);
+        let wide = width >= px(920.);
+        let paused = self.list_paused;
         let table = self.table.read(cx).delegate();
         let opts = &table.opts;
         let filters = [("Uses GPU", opts.gpu_only), ("Mine", opts.mine_only)];
-        let count = filters.iter().filter(|(_, enabled)| *enabled).count();
+        let filtered = opts.gpu_only || opts.mine_only;
         let view = opts.view;
         let state = cx.entity();
         let filters_state = state.clone();
-        let mut controls = div().flex().items_center().gap(px(4.));
-        if !small {
-            let (n, unit) = if count > 0 || !table.filter.is_empty() {
-                (table.rows.len(), "matches")
+        let mut controls = div()
+            .flex()
+            .items_center()
+            .gap(px(if small { 1. } else { 6. }));
+        if width >= px(850.) {
+            let (n, one, many) = if filtered || !table.filter.is_empty() {
+                (table.rows.len(), "match", "matches")
             } else if view == View::Apps {
                 (
                     table.rows.iter().filter(|row| row.depth == 0).count(),
+                    "app",
                     "apps",
                 )
             } else {
-                (table.list.len(), "processes")
+                (table.list.len(), "process", "processes")
             };
-            controls = controls.child(label(format!("{n} {unit}")).mr(px(12.)));
+            let unit = if n == 1 { one } else { many };
+            controls = controls.child(
+                if paused {
+                    label("List paused").text_color(hsla(WARM))
+                } else {
+                    label(format!("{} {unit}", crate::format::grouped(n as u64)))
+                }
+                .mr(px(6.)),
+            );
         }
-        controls
-            .child(
-                div().debug_selector(|| "view menu".into()).child(
-                    Button::new("view")
-                        .ghost()
-                        .label(if small && view == View::Apps {
-                            "Apps"
-                        } else {
-                            view.label()
+        let views = if wide {
+            div()
+                .flex()
+                .gap(px(2.))
+                .bg(hsla(BG))
+                .p(px(3.))
+                .rounded(CONTROL_RADIUS)
+                .children(View::ALL.map(|option| {
+                    let active = option == view;
+                    div()
+                        .id(option.key())
+                        .role(gpui::Role::Button)
+                        .debug_selector(move || format!("view {}", option.key()))
+                        .aria_label(option.label())
+                        .aria_toggled(active.into())
+                        .flex()
+                        .items_center()
+                        .px(px(11.))
+                        .h(px(26.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(if active { TEXT } else { MUTED }))
+                        .when(active, |d| d.bg(hsla(TRACK)))
+                        .when(!active, |d| {
+                            d.hover(|s| s.bg(hsla(SURFACE_2)).text_color(hsla(TEXT)))
                         })
-                        .dropdown_caret(true)
-                        .accessibility_label("Process view")
-                        .dropdown_menu_with_anchor(
-                            gpui::Anchor::TopRight,
-                            move |mut menu, window, _| {
-                                for option in View::ALL {
-                                    menu = menu.item(
-                                        PopupMenuItem::new(option.label())
-                                            .checked(view == option)
-                                            .on_click(window.listener_for(
-                                                &state,
-                                                move |this, _, _, cx| {
-                                                    this.set_process_options(
-                                                        |opts| opts.view = option,
-                                                        cx,
-                                                    );
-                                                },
-                                            )),
-                                    );
-                                }
-                                menu
-                            },
-                        ),
-                ),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_process_options(|o| o.view = option, cx)
+                        }))
+                        .child(option.label())
+                }))
+        } else {
+            div().debug_selector(|| "view menu".into()).child(
+                Button::new("view")
+                    .ghost()
+                    .label(view.label())
+                    .dropdown_caret(true)
+                    .accessibility_label("Process view")
+                    .dropdown_menu_with_anchor(
+                        gpui::Anchor::TopRight,
+                        move |mut menu, window, _| {
+                            for option in View::ALL {
+                                menu = menu.item(
+                                    PopupMenuItem::new(option.label())
+                                        .checked(view == option)
+                                        .on_click(window.listener_for(
+                                            &state,
+                                            move |this, _, _, cx| {
+                                                this.set_process_options(
+                                                    |opts| opts.view = option,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                );
+                            }
+                            menu
+                        },
+                    ),
+            )
+        };
+        let pause_label = if paused { "Resume list" } else { "Pause list" };
+        controls
+            .child(views)
+            .child(
+                div()
+                    .debug_selector(|| "filter menu".into())
+                    .rounded(CONTROL_RADIUS)
+                    .when(filtered, |d| d.bg(alpha(accent(), 0.2)))
+                    .child(
+                        Button::new("filters")
+                            .ghost()
+                            .icon(Icon::new(super::Lucide::ListFilter))
+                            .accessibility_label("Filter processes")
+                            .when(!small, |b| {
+                                b.label(match filters {
+                                    [(_, true), (_, true)] => "Mine + GPU",
+                                    [(_, true), _] => "Uses GPU",
+                                    [_, (_, true)] => "Mine",
+                                    _ => "Filter",
+                                })
+                                .dropdown_caret(true)
+                            })
+                            .when(small, |b| b.tooltip("Filter processes"))
+                            .dropdown_menu_with_anchor(
+                                gpui::Anchor::TopRight,
+                                move |mut menu, window, _| {
+                                    for (index, (name, enabled)) in filters.into_iter().enumerate()
+                                    {
+                                        menu = menu.item(
+                                            PopupMenuItem::new(name).checked(enabled).on_click(
+                                                window.listener_for(
+                                                    &filters_state,
+                                                    move |this, _, _, cx| {
+                                                        this.set_process_options(
+                                                            |opts| {
+                                                                if index == 0 {
+                                                                    opts.gpu_only = !opts.gpu_only;
+                                                                } else {
+                                                                    opts.mine_only =
+                                                                        !opts.mine_only;
+                                                                }
+                                                            },
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                    menu
+                                },
+                            ),
+                    ),
             )
             .child(
-                div().debug_selector(|| "filter menu".into()).child(
-                    Button::new("filters")
-                        .ghost()
-                        .label(if count == 0 {
-                            "Filter".to_owned()
-                        } else {
-                            format!("Filter ({count})")
-                        })
-                        .dropdown_caret(true)
-                        .dropdown_menu_with_anchor(
-                            gpui::Anchor::TopRight,
-                            move |mut menu, window, _| {
-                                for (index, (name, enabled)) in filters.into_iter().enumerate() {
-                                    menu = menu.item(
-                                        PopupMenuItem::new(name).checked(enabled).on_click(
-                                            window.listener_for(
-                                                &filters_state,
-                                                move |this, _, _, cx| {
-                                                    this.set_process_options(
-                                                        |opts| {
-                                                            if index == 0 {
-                                                                opts.gpu_only = !opts.gpu_only;
-                                                            } else {
-                                                                opts.mine_only = !opts.mine_only;
-                                                            }
-                                                        },
-                                                        cx,
-                                                    );
-                                                },
-                                            ),
-                                        ),
-                                    );
-                                }
-                                menu
-                            },
-                        ),
-                ),
+                div()
+                    .debug_selector(|| "pause list".into())
+                    .rounded(CONTROL_RADIUS)
+                    .when(paused, |d| d.bg(alpha(WARM, 0.22)))
+                    .child(
+                        Button::new("pause-list")
+                            .ghost()
+                            .icon(Icon::new(if paused {
+                                super::Lucide::Play
+                            } else {
+                                super::Lucide::Pause
+                            }))
+                            .accessibility_label(pause_label)
+                            .tooltip(format!("{pause_label} (Space)"))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_list(cx))),
+                    ),
             )
     }
 
@@ -818,17 +946,6 @@ impl Kounter {
             .flex_1()
             .min_w_0()
             .h_full()
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                let hovered = *hovered;
-                this.table.update(cx, |t, cx| {
-                    t.delegate_mut().set_hold(hovered);
-                    if !hovered {
-                        reselect(t, cx);
-                    }
-                    cx.notify();
-                });
-                cx.notify();
-            }))
             .child(
                 DataTable::new(&self.table)
                     .with_size(Size::Size(px(ROW_HEIGHT)))
@@ -838,7 +955,7 @@ impl Kounter {
                     .accessibility_label("Processes"),
             );
         let replace =
-            table.selected.is_some() && window.viewport_size().width < px(INLINE_INSPECTOR);
+            table.selected.is_some() && super::content_width(window) < px(INLINE_INSPECTOR);
         div().size_full().flex().flex_col().child(
             div()
                 .flex()
@@ -1334,6 +1451,10 @@ impl Kounter {
 
     /// Delete, Enter and Escape on the Processes screen. Returns whether the key was used.
     pub(super) fn processes_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if key == "space" && self.page == Page::Processes && self.processes.pending.is_none() {
+            self.toggle_list(cx);
+            return true;
+        }
         if key == "escape"
             && self.processes.pending.is_none()
             && self.selected_process(cx).is_some()
@@ -1434,68 +1555,79 @@ mod tests {
         t.rows.iter().map(|r| r.pid).collect()
     }
 
-    fn exited(t: &ProcessTable) -> Vec<u32> {
-        let mut v: Vec<u32> = t
-            .exited
-            .values()
-            .filter(|p| p.state == b'X')
-            .map(|p| p.pid)
-            .collect();
-        v.sort();
-        v
+    #[test]
+    fn resizing_preserves_the_sort_and_fits_every_header() {
+        for sort in Col::ALL {
+            for available in [
+                518.,
+                INLINE_INSPECTOR - PANE_WIDTH,
+                560.,
+                659.,
+                660.,
+                1038.,
+                1280.,
+                1920.,
+            ] {
+                let layout = ColumnLayout::new(available, sort);
+                assert!(layout.columns.contains(&sort));
+                let used: f32 = layout.columns.iter().map(|&c| layout.width(c)).sum();
+                assert_eq!(used, available - 16.);
+            }
+        }
     }
 
     #[test]
-    fn held_rows_give_way_to_a_list_for_a_new_filter() {
+    fn usage_bars_compare_only_displayed_processes() {
         let mut t = ProcessTable::new(1000);
-        t.set_processes(machine(), "");
-        t.set_hold(true);
-        t.set_processes(vec![p(10, 1, "editor"), p(11, 10, "helper")], "e");
-        assert_eq!(pids(&t), vec![10, 11]);
-        assert!(exited(&t).is_empty());
+        t.opts.mine_only = true;
+        let mut hidden = p(1, 0, "other");
+        hidden.uid = 0;
+        let mut shown = p(2, 0, "mine");
+        shown.cpu = 2.5;
+        t.set_processes(vec![hidden, shown], "");
+        assert_eq!(t.peaks[0], 2.5);
     }
 
     #[test]
-    fn held_rows_keep_a_process_that_exits() {
+    fn filters_do_not_imply_that_no_apps_are_running() {
         let mut t = ProcessTable::new(1000);
-        t.set_processes(machine(), "");
-        t.set_hold(true);
-        t.set_processes(vec![p(10, 1, "editor"), p(11, 10, "helper")], "");
-        assert_eq!(pids(&t), vec![10, 20]);
-        assert_eq!(exited(&t), vec![20]);
-        t.set_processes(vec![p(10, 1, "editor")], "");
-        assert_eq!(t.process(20).unwrap().name, "shell");
-        assert_eq!(t.process(20).unwrap().cpu, 0.0);
-        // The pointer leaves: the exited row goes.
-        t.set_hold(false);
-        assert_eq!(pids(&t), vec![10]);
-        assert!(exited(&t).is_empty());
+        t.opts.view = View::Apps;
+        t.set_processes(vec![], "");
+        assert_eq!(t.empty_message(), "No desktop applications are running.");
+        t.opts.gpu_only = true;
+        assert_eq!(t.empty_message(), "No matching desktop applications.");
+        t.opts.gpu_only = false;
+        t.set_processes(vec![], "editor");
+        assert_eq!(t.empty_message(), "No matching desktop applications.");
     }
 
     #[test]
-    fn held_rows_follow_live_values_across_reordering_and_pid_reuse() {
+    fn live_rows_track_new_processes_exits_and_pid_reuse() {
         let mut t = ProcessTable::new(1000);
         t.set_processes(machine(), "");
-        t.set_hold(true);
-        t.set_processes(vec![p(20, 1, "shell")], "");
-        assert_eq!(t.info(0).unwrap().1.state, b'X');
+        assert_eq!(pids(&t), vec![10, 11, 20]);
+        t.set_processes(vec![p(20, 1, "shell"), p(15, 1, "new")], "");
+        assert_eq!(pids(&t), vec![15, 20]);
+        assert!(t.process(10).is_none());
         t.set_processes(vec![p(20, 1, "shell"), p(10, 1, "worker")], "");
         assert_eq!(t.info(0).unwrap().1.name, "worker");
         assert_eq!(t.info(1).unwrap().1.name, "shell");
-        assert!(t.exited.is_empty());
     }
 
     #[test]
-    fn a_filtered_list_shows_expanded() {
+    fn collapsing_a_search_result_does_not_change_the_unfiltered_tree() {
         let mut t = ProcessTable::new(1000);
+        t.opts.view = View::Tree;
         t.set_processes(machine(), "");
-        assert!(!t.opts.expand_all);
         assert_eq!(pids(&t), vec![10, 20]);
         t.set_processes(machine(), "e");
-        assert!(t.opts.expand_all);
+        assert_eq!(pids(&t), vec![10, 11, 20]);
+        t.toggle(10);
+        t.set_processes(machine(), "e");
+        assert_eq!(pids(&t), vec![10, 20]);
+        t.set_processes(machine(), "ed");
         assert_eq!(pids(&t), vec![10, 11, 20]);
         t.set_processes(machine(), "");
-        assert!(!t.opts.expand_all);
         assert_eq!(pids(&t), vec![10, 20]);
     }
 }

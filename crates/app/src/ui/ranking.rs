@@ -127,7 +127,7 @@ impl Kounter {
     }
 
     pub(super) fn ranking(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let width = f32::from(window.viewport_size().width);
+        let width = f32::from(super::content_width(window));
         let narrow = width < super::SIDE_BY_SIDE;
         let side = div()
             .debug_selector(|| "ranking panel".into())

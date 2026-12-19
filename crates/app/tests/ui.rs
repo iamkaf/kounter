@@ -195,16 +195,18 @@ fn tree_expands_and_views_switch(cx: &mut TestAppContext) {
     ];
     let (view, cx) = open_processes(cx, list);
     let rows = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).process_rows(cx));
+    assert_eq!(rows(cx), vec![10, 11, 20]);
+    click(cx, "view tree");
     assert_eq!(rows(cx), vec![10, 20]);
 
     click(cx, "toggle 10");
     assert_eq!(rows(cx), vec![10, 11, 20]);
 
-    choose(cx, "view menu", 1);
+    click(cx, "view flat");
     assert_eq!(rows(cx), vec![10, 11, 20]);
-    choose(cx, "view menu", 2);
+    click(cx, "view apps");
     assert!(rows(cx).is_empty());
-    choose(cx, "view menu", 0);
+    click(cx, "view tree");
     click(cx, "toggle 10");
     assert_eq!(rows(cx), vec![10, 20]);
 
@@ -213,13 +215,57 @@ fn tree_expands_and_views_switch(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn rows_hold_still_under_the_pointer(cx: &mut TestAppContext) {
+fn pause_holds_the_list_and_search_resumes_it(cx: &mut TestAppContext) {
+    let [editor, helper, shell] = editor_and_shell();
+    let (view, cx) = open_processes(cx, vec![editor]);
+    let rows = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).process_rows(cx));
+    click(cx, "pause list");
+    view.update(cx, |v, cx| v.show(vec![helper.clone()], None, cx));
+    assert_eq!(rows(cx), vec![10]);
+    cx.simulate_keystrokes("space");
+    view.update(cx, |v, cx| v.show(vec![helper], None, cx));
+    assert_eq!(rows(cx), vec![11]);
+    cx.simulate_keystrokes("space /");
+    cx.simulate_input("shell");
+    view.update(cx, |v, cx| v.show(vec![shell], None, cx));
+    assert_eq!(rows(cx), vec![20]);
+    cx.simulate_keystrokes("escape");
+    view.update(cx, |v, cx| v.show(editor_and_shell().into(), None, cx));
+    click(cx, "pause list");
+    click(cx, "nav Overview");
+    click(cx, "nav Processes");
+    view.update(cx, |v, cx| v.show(vec![], None, cx));
+    assert!(rows(cx).is_empty());
+}
+
+#[gpui::test]
+fn search_opens_only_current_results_and_escape_clears(cx: &mut TestAppContext) {
+    let [editor, _, shell] = editor_and_shell();
+    let (view, cx) = open_processes(cx, vec![editor]);
+    let selected = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).selected_process(cx));
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("shell");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(selected(cx), None);
+    view.update(cx, |v, cx| v.show(vec![shell], None, cx));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(selected(cx), Some(20));
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("editor");
+    assert_eq!(cx.read(|cx| view.read(cx).filter_text(cx)), "editor");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(cx.read(|cx| view.read(cx).filter_text(cx)), "");
+    assert!(!cx.update(|w, cx| view.read(cx).filter_focused(w, cx)));
+    assert_eq!(selected(cx), None);
+}
+
+#[gpui::test]
+fn live_sort_keeps_selection_on_the_same_pid(cx: &mut TestAppContext) {
     let (view, cx) = open_processes(cx, vec![process(10, 1, "a", 5.0), process(20, 1, "b", 2.0)]);
     click(cx, "process 20");
     assert_eq!(cx.read(|cx| view.read(cx).selected_process(cx)), Some(20));
 
-    // The pointer is over the table (the click left it there): b overtakes a, but the rows
-    // stay put until the pointer leaves.
+    // Leave the pointer over the table as b overtakes a.
     view.update(cx, |v, cx| {
         v.show(
             vec![process(10, 1, "a", 1.0), process(20, 1, "b", 9.0)],
@@ -229,14 +275,6 @@ fn rows_hold_still_under_the_pointer(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let rows = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).process_rows(cx));
-    assert_eq!(rows(cx), vec![10, 20]);
-
-    cx.simulate_mouse_move(
-        gpui::point(gpui::px(5.), gpui::px(5.)),
-        None,
-        Modifiers::none(),
-    );
-    cx.run_until_parked();
     assert_eq!(rows(cx), vec![20, 10]);
     assert_eq!(cx.read(|cx| view.read(cx).selected_process(cx)), Some(20));
 }
@@ -255,6 +293,7 @@ fn the_filter_shows_the_list_fetched_with_it(cx: &mut TestAppContext) {
     let [editor, helper, shell] = editor_and_shell();
     let all = vec![editor.clone(), helper.clone(), shell];
     let (view, cx) = open_processes(cx, all.clone());
+    click(cx, "view tree");
     let rows = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).process_rows(cx));
     assert_eq!(rows(cx), vec![10, 20]);
 
@@ -284,35 +323,21 @@ fn the_filter_shows_the_list_fetched_with_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_filter_replaces_rows_held_under_the_pointer(cx: &mut TestAppContext) {
-    let [editor, helper, shell] = editor_and_shell();
-    let (view, cx) = open_processes(cx, vec![editor.clone(), helper.clone(), shell.clone()]);
-    let rows = |cx: &mut VisualTestContext| cx.read(|cx| view.read(cx).process_rows(cx));
-
-    // The pointer stays over the table (the click leaves it there), which holds its rows still.
-    click(cx, "process 20");
-    let mut busier = shell;
-    busier.cpu = 9.0;
+fn a_tick_during_a_click_never_selects_the_replacement_row(cx: &mut TestAppContext) {
+    let (view, cx) = open_processes(cx, vec![process(10, 1, "a", 5.), process(20, 1, "b", 2.)]);
+    let at = cx.debug_bounds("process 20").unwrap().center();
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
     view.update(cx, |v, cx| {
-        v.show(vec![editor.clone(), helper.clone(), busier], None, cx)
+        v.show(
+            vec![process(10, 1, "a", 1.), process(20, 1, "b", 9.)],
+            None,
+            cx,
+        )
     });
     cx.run_until_parked();
-    assert_eq!(rows(cx), vec![10, 20]);
-
-    // The list for a new filter replaces them anyway, rather than showing shell as exited.
-    cx.simulate_keystrokes("/");
-    cx.simulate_input("help");
-    // GPUI ends hover on a key press until the mouse moves: move it, as a user would while
-    // the list for the new filter is on its way.
-    let over = cx
-        .debug_bounds("process 20")
-        .expect("row 20 drawn")
-        .center();
-    cx.simulate_mouse_move(over, None, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
-    view.update(cx, |v, cx| v.show(vec![editor, helper], None, cx));
-    cx.run_until_parked();
-    assert_eq!(rows(cx), vec![10, 11]);
+    assert_ne!(cx.read(|cx| view.read(cx).selected_process(cx)), Some(10));
 }
 
 #[gpui::test]
@@ -790,7 +815,26 @@ fn view_and_filter_fit_at_minimum_width(cx: &mut TestAppContext) {
         cx.debug_bounds("hardware menu").unwrap().right()
             <= cx.debug_bounds("view menu").unwrap().left()
     );
-    choose(cx, "view menu", 1);
+    choose(cx, "view menu", 0);
     choose(cx, "filter menu", 0);
     assert_eq!(cx.read(|cx| view.read(cx).process_rows(cx)), vec![10, 20]);
+}
+
+#[gpui::test]
+fn floating_frame_leaves_room_for_all_columns(cx: &mut TestAppContext) {
+    let (_, cx) = open_processes(cx, vec![process(3_604_900, 1, "editor", 5.)]);
+    let handle = cx.update(|window, _| window.window_handle());
+    cx.simulate_window_decorations_change(
+        handle,
+        gpui::Decorations::Client {
+            tiling: Default::default(),
+        },
+    );
+    for (width, last) in [(1080., "sort Threads"), (560., "sort Disk")] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(780.)));
+        cx.run_until_parked();
+        // The test window has no Root wrapper, so allow for the shadow explicitly.
+        let right = cx.debug_bounds(last).unwrap().right();
+        assert!(right <= gpui::px(width - 40.), "{width} {right:?}");
+    }
 }
