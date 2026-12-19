@@ -4,7 +4,7 @@ use kounter_collector::sampler::{self, Collector, MAX_TICK, MIN_TICK};
 use kounter_collector::service::Service;
 use kounter_proto::{BUS_NAME, OBJECT_PATH, sort, summary};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
@@ -106,6 +106,7 @@ fn main() -> ExitCode {
 
 fn serve(tick: Duration) -> zbus::Result<()> {
     let collector = Arc::new(Mutex::new(Collector::new(tick)));
+    let tick_changed = Arc::new(Condvar::new());
     let mut saved_peak = config::load_net_peak();
     lock(&collector).set_net_peak(saved_peak);
     // Take a first sample before claiming the name, so no client ever sees an empty summary.
@@ -118,30 +119,21 @@ fn serve(tick: Duration) -> zbus::Result<()> {
             .allow_name_replacements(false)
             .replace_existing_names(false)
             .name(BUS_NAME)
-            .serve_at(OBJECT_PATH, Service::new(collector.clone()))
+            .serve_at(
+                OBJECT_PATH,
+                Service::new(collector.clone(), tick_changed.clone()),
+            )
             .build(),
     )?;
     let iface = zbus::block_on(conn.object_server().interface::<_, Service>(OBJECT_PATH))?;
     eprintln!("kounter-collector: serving {BUS_NAME}, sampling every {tick:?}");
 
     // Between `block_on` calls, zbus's helper thread runs the connection and answers calls.
-    let mut tick = tick;
-    let mut next = Instant::now() + tick;
+    let mut last = Instant::now();
     loop {
-        let now = Instant::now();
-        if next > now {
-            std::thread::sleep(next - now);
-        }
-        // Fixed deadlines keep the rate steady; after a long stall (suspend), start over.
-        next += tick;
-        if next < Instant::now() {
-            next = Instant::now() + tick;
-        }
         let (seq, peak) = {
-            let mut c = lock(&collector);
+            let mut c = wait_for_tick(lock(&collector), &tick_changed, &mut last);
             c.sample();
-            // SetTick() may have changed it.
-            tick = c.tick();
             (c.seq(), c.net_peak())
         };
         // A download climbs to its top speed over several ticks: write only when the peak
@@ -167,6 +159,26 @@ fn serve(tick: Duration) -> zbus::Result<()> {
     }
 }
 
+/// Recompute the deadline whenever SetTick wakes the sampler, even mid-sleep.
+fn wait_for_tick<'a>(
+    mut c: MutexGuard<'a, Collector>,
+    changed: &Condvar,
+    last: &mut Instant,
+) -> MutexGuard<'a, Collector> {
+    loop {
+        let now = Instant::now();
+        let next = *last + c.tick();
+        if next <= now {
+            // Keep fixed deadlines, but don't play catch-up after a long stall.
+            *last = if next + c.tick() <= now { now } else { next };
+            return c;
+        }
+        (c, _) = changed
+            .wait_timeout(c, next - now)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// The sampler keeps two or three files open per process. systemd starts services with a soft
 /// limit of 1024 descriptors, too few on a busy desktop, so raise it to the hard limit.
 fn raise_fd_limit() {
@@ -183,7 +195,7 @@ fn raise_fd_limit() {
     }
 }
 
-fn lock(c: &Mutex<Collector>) -> std::sync::MutexGuard<'_, Collector> {
+fn lock(c: &Mutex<Collector>) -> MutexGuard<'_, Collector> {
     c.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -417,5 +429,29 @@ fn bytes(n: u64) -> String {
         format!("{n} B")
     } else {
         format!("{v:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shorter_tick_wakes_the_current_wait() {
+        let collector = Mutex::new(Collector::new(MAX_TICK));
+        let changed = Condvar::new();
+        std::thread::scope(|scope| {
+            // The setter can only take the lock once wait_for_tick is asleep.
+            let c = lock(&collector);
+            let start = Instant::now();
+            let mut last = start - MIN_TICK;
+            scope.spawn(|| {
+                lock(&collector).set_tick(MIN_TICK);
+                changed.notify_one();
+            });
+            let c = wait_for_tick(c, &changed, &mut last);
+            assert_eq!(c.tick(), MIN_TICK);
+            assert!(start.elapsed() < MAX_TICK - MIN_TICK);
+        });
     }
 }

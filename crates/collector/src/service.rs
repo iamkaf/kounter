@@ -6,7 +6,7 @@ use kounter_proto::{
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use zbus::object_server::SignalEmitter;
 use zbus::{OwnedVariant, fdo, interface};
@@ -19,6 +19,7 @@ use zbus::{OwnedVariant, fdo, interface};
 /// only its caller.
 pub struct Service {
     collector: Arc<Mutex<Collector>>,
+    tick_changed: Arc<Condvar>,
     /// Apart from the collector: some sensors take a millisecond or two each to read (NVMe
     /// drives, memory modules on I²C), and the sampler shouldn't wait for them.
     hwmon: Arc<Mutex<Sensors>>,
@@ -34,9 +35,10 @@ const SLOW_LIMIT: Duration = Duration::from_secs(3);
 const SLOW_LIMIT: Duration = Duration::from_millis(200);
 
 impl Service {
-    pub fn new(collector: Arc<Mutex<Collector>>) -> Self {
+    pub fn new(collector: Arc<Mutex<Collector>>, tick_changed: Arc<Condvar>) -> Self {
         Self {
             collector,
+            tick_changed,
             hwmon: Arc::new(Mutex::new(Sensors::new(hwmon::HWMON))),
             pss: Arc::default(),
             sensors_stuck: Arc::default(),
@@ -182,6 +184,7 @@ impl Service {
         let tick = self
             .lock()
             .set_tick(std::time::Duration::from_millis(u64::from(ms)));
+        self.tick_changed.notify_one();
         let ms = tick.as_millis() as u32;
         if let Err(e) = crate::config::save_tick(ms) {
             eprintln!("kounter-collector: could not save the tick: {e}");

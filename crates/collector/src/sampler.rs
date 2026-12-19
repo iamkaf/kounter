@@ -730,8 +730,13 @@ impl Collector {
         p.state = state;
         p.nice = nice;
         p.threads = threads;
+        // A job born since the last scan started with zero CPU and I/O counters.
+        // Otherwise a job lasting just one scan would always appear idle. Don't
+        // charge an older job's lifetime usage when we have no previous sample.
+        let born_since_scan = !known
+            && dt.is_some_and(|dt| start_time as f64 / self.clk_tck >= uptime - dt.as_secs_f64());
         p.cpu = match scale {
-            Some(scale) if known => {
+            Some(scale) if known || born_since_scan => {
                 (cpu_ticks.saturating_sub(p.cpu_ticks) as f64 * scale).min(100.0)
             }
             _ => 0.0,
@@ -760,28 +765,17 @@ impl Collector {
         }
 
         if p.io_denied {
+            p.io_bytes = None;
             return Some(threads);
         }
-        match read_held(&mut p.io, &mut self.path, pid, "io", &mut self.buf) {
-            Ok(n) => {
-                let now = parse::pid_io(&self.buf[..n]);
-                (p.read, p.write) = match (p.io_bytes, now, dt) {
-                    (Some((r0, w0)), Some((r1, w1)), Some(dt)) if !dt.is_zero() => {
-                        let secs = dt.as_secs_f64();
-                        (
-                            r1.saturating_sub(r0) as f64 / secs,
-                            w1.saturating_sub(w0) as f64 / secs,
-                        )
-                    }
-                    _ => (0.0, 0.0),
-                };
-                p.io_bytes = now;
+        let bytes = match read_held(&mut p.io, &mut self.path, pid, "io", &mut self.buf) {
+            Ok(n) => parse::pid_io(&self.buf[..n]),
+            Err(e) => {
+                p.io_denied = e.kind() == io::ErrorKind::PermissionDenied;
+                None
             }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                p.io_denied = true;
-            }
-            Err(_) => {}
-        }
+        };
+        p.update_io(bytes, dt, born_since_scan);
         Some(threads)
     }
 
@@ -1053,7 +1047,7 @@ impl Collector {
             let started = boot + (p.start_time as f64 / self.clk_tck) as u64;
             put(detail::START_TIME, started.into());
         }
-        if !p.io_denied {
+        if p.io_bytes.is_some() {
             put(detail::READ, p.read.into());
             put(detail::WRITE, p.write.into());
         }
@@ -1243,9 +1237,35 @@ impl Proc {
         Some(())
     }
 
+    fn update_io(
+        &mut self,
+        bytes: Option<(u64, u64)>,
+        dt: Option<Duration>,
+        born_since_scan: bool,
+    ) {
+        let prev = if born_since_scan {
+            Some((0, 0))
+        } else {
+            self.io_bytes
+        };
+        // A missing read invalidates the baseline. Otherwise the next tick
+        // would count several intervals of activity as one.
+        self.io_bytes = bytes;
+        (self.read, self.write) = match (prev, bytes, dt) {
+            (Some((r0, w0)), Some((r1, w1)), Some(dt)) if !dt.is_zero() => {
+                let secs = dt.as_secs_f64();
+                (
+                    r1.saturating_sub(r0) as f64 / secs,
+                    w1.saturating_sub(w0) as f64 / secs,
+                )
+            }
+            _ => (0.0, 0.0),
+        };
+    }
+
     /// Read + write, bytes per second; negative when unreadable.
     fn disk(&self) -> f64 {
-        if self.io_denied {
+        if self.io_bytes.is_none() {
             -1.0
         } else {
             self.read + self.write
@@ -1804,6 +1824,39 @@ mod tests {
         assert_eq!(c.net_peak(), (52e6, NET_PEAK_FLOOR));
         c.sample();
         assert!(c.summary().contains_key(summary::NET_PEAK_DOWN));
+    }
+
+    #[test]
+    fn counts_cpu_for_jobs_born_during_the_sample() {
+        let mut c = Collector::new(MIN_TICK);
+        c.clk_tck = 100.0;
+        c.thread_load = vec![0.0; 4];
+        let mut sample = |dt, uptime| {
+            // Simulate PID reuse. The new job started at 24.71 s and used two ticks.
+            let pid = std::process::id();
+            let mut old = Proc::new(1, true);
+            old.stat = Some(File::open("tests/fixtures/pid_stat_spaces").unwrap());
+            c.procs.insert(pid, old);
+            c.sample_process(pid, dt, uptime).unwrap();
+            c.procs[&pid].cpu
+        };
+        assert_eq!(sample(None, 25.0), 0.0);
+        assert_eq!(sample(Some(Duration::from_secs(1)), 25.0), 0.5);
+        assert_eq!(sample(Some(Duration::from_secs(1)), 26.0), 0.0);
+    }
+
+    #[test]
+    fn disk_usage_counts_new_jobs_and_resets_after_a_missing_read() {
+        let mut p = Proc::new(0, false);
+        let dt = Some(Duration::from_secs(2));
+        p.update_io(Some((100, 200)), dt, true);
+        assert_eq!(p.disk(), 150.0);
+        p.update_io(None, dt, false);
+        assert_eq!(p.disk(), -1.0);
+        p.update_io(Some((400, 500)), dt, false);
+        assert_eq!(p.disk(), 0.0);
+        p.update_io(Some((410, 530)), dt, false);
+        assert_eq!(p.disk(), 20.0);
     }
 
     #[test]
