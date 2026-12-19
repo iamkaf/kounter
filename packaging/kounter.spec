@@ -17,7 +17,7 @@
 %endif
 
 Name:           kounter
-Version:        0.6.3
+Version:        0.7.0
 Release:        1%{?dist}
 Summary:        A fast system monitor for KDE Plasma
 
@@ -98,6 +98,11 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/*.desktop
 %{_datadir}/plasma/plasmoids/io.github.iamkaf.kounter/
 
 %changelog
+* Sat Dec 19 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.7.0-1
+- Processes: live sorting under the pointer, an explicit pause, responsive columns,
+  one-click views and keyboard search. Flat is the default for new configurations.
+- Collector: apply rate changes promptly and count CPU and disk activity from new jobs.
+
 * Sat Dec 12 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.6.3-1
 - Keep graph peaks, run on older glibc, fix sensors and filesystem fullness, confirm suspend, escalate to force quit, and restart the collector on upgrade.
 
