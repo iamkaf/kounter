@@ -71,11 +71,21 @@ Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
     voltage or current to compare devices.
 
   Move across any graph to read it at that instant.
-- **Processes** has tree, flat and per-app views; the per-app view totals each app's
-  processes. Find one by name, command line or PID. Click a column heading to sort,
-  then click again to reverse the order. Select a row for details, priority, suspend
-  and end-process actions; suspending asks first, and a process that ignores **End**
-  can be force quit. Press Escape to return to the list.
+- **Processes** starts in **Flat** view, with the busiest process first. **Tree** sorts
+  siblings by their own readings. **Apps** groups desktop applications and sorts them
+  by their totals. Switch views directly in the toolbar or use the view menu in a narrow
+  window. Kounter remembers your last choice.
+  - Click a heading to sort and again to reverse. The active resource column shows bars
+    relative to the largest reading in the list. CPU percentages are shares of the whole
+    machine. A dash means the reading is unavailable.
+  - The list stays sorted under the pointer. Press **Space** or click **Pause** to hold
+    the rows and their readings still. Process details stay live. Press **Space** again,
+    change the search or leave the page to resume.
+  - Search by name, command line or PID. **Enter** opens the first result. **Escape**
+    clears a focused search. The **Mine** and **Uses GPU** filters work together.
+  - Select a process to see its details, set priority, suspend it or end it. Kounter
+    asks before suspending or ending a process. You can force quit one that ignores
+    **End**. Press **Escape** to return to the list.
 - **Panel widgets you can read from across the room:** one per metric, all solid bars, in
   the color you choose. Click one for a minute of history and the busiest processes.
 - **Tray icons:** for desktops without Plasma's panel.
@@ -157,7 +167,8 @@ to add the service, the desktop entries and the panel widget.
 - **Tray icons:** start **Kounter Tray Icons** from the launcher.
   `kounter-tray --only cpu,gpu` shows fewer icons.
 - Press `/` or `Ctrl+F` to find a process, or `Ctrl+1` through `Ctrl+8` to switch pages.
-  On Overview, `Space` pauses or resumes the graphs. In process details, `Delete` asks
+  On Overview and Processes, `Space` pauses or resumes the graphs or list.
+  In process details, `Delete` asks
   to end the selected process, `Enter` confirms and `Escape` backs out.
 
 Settings are in `~/.config/kounter/`. The fastest your network has gone is in

@@ -529,8 +529,7 @@ for its capacity while those values aren't displayed.
 
 ### Processes table
 
-The table owns the received list and indexes it by PID. A held row only
-needs a separate copy when its process exits. To isolate allocations, count
+The table owns the received list and indexes it by PID. To isolate allocations, count
 allocator calls and requested bytes during transfer to the table and
 `ProcessTable::set_processes` in an optimized build. Exclude construction of
 the input and include tree layout. For 1,000 rows (PIDs 1 through 1,000,
@@ -580,3 +579,24 @@ median was effectively unchanged. Peak and steady RSS were lower in every
 pair. Across all six starts per build, median first data was 576 ms before
 and 473 ms after. Scheduling variation was large enough that these runs
 cannot establish a startup speedup.
+
+## 0.7.0 (2026-12-19)
+
+### Process list and sampler checks
+
+The process list now updates its order and values together on each sample, including
+when the pointer is over it. The earlier measurements with the pointer off the table
+still describe live updates. Pause holds the displayed list while the inspector
+continues to receive fresh details.
+
+On a private session bus, start the collector at a 5 s interval, request 250 ms
+with `SetTick` and record the first three sample times from the change. With 0.6.3,
+the three samples arrived after 5.03, 10.08 and 10.27 s. Waking the sampler when
+the interval changes brought them to 0.27, 0.53 and 0.78 s in a repeat run.
+These are individual runs, subject to scheduling jitter.
+
+With process scanning active, a new CPU workload writing 1 MiB between samples
+previously showed zero CPU and disk activity on its first appearance. It now
+reported 0.51% CPU and 543,631 B/s in the test. The first scan after an idle
+period still establishes a baseline for existing processes. A missed I/O read
+also resets the baseline so the next interval can't inherit earlier activity.
