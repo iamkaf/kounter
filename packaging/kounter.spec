@@ -17,7 +17,7 @@
 %endif
 
 Name:           kounter
-Version:        0.7.0
+Version:        0.8.0
 Release:        1%{?dist}
 Summary:        A fast system monitor for KDE Plasma
 
@@ -98,6 +98,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/*.desktop
 %{_datadir}/plasma/plasmoids/io.github.iamkaf.kounter/
 
 %changelog
+* Tue Dec 22 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.8.0-1
+- Panel widget: a narrow bar beside the CPU bars shows the temperature, 0 to 100 °C.
+
 * Sat Dec 19 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.7.0-1
 - Processes: live sorting under the pointer, an explicit pause, responsive columns,
   one-click views and keyboard search. Flat is the default for new configurations.
