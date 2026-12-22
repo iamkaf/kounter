@@ -102,10 +102,10 @@ Measured on a Ryzen 9 7900X with an RTX 4070 Ti Super and Plasma 6.8.
 
 ### The panel widgets
 
-![The panel widgets: a bar per CPU thread, memory and swap, GPU load and VRAM, network down and up](.github/widgets.png)
+![The panel widgets: a bar per CPU thread and its temperature, memory and swap, GPU load and VRAM, network down and up](.github/widgets.png)
 
-The GPU's load counts its video encoder, so recording and streaming show. The network bar is
-on a log scale from 1 KiB/s to the fastest your connection has gone, so a trickle still shows
+The narrow bar beside the CPU's is its temperature, from 0 to 100 °C. The GPU's load counts
+its video encoder, so recording and streaming show. The network bar is on a log scale from 1 KiB/s to the fastest your connection has gone, so a trickle still shows
 and a full bar is your best. Each widget stays in its own color and turns red only past a
 threshold: CPU or memory over 90%, or the GPU over 85 °C.
 
@@ -163,7 +163,7 @@ to add the service, the desktop entries and the panel widget.
 - **Panel widgets:** right-click the panel, choose **Add Widgets…** and add **Kounter**,
   once per metric. Right-click one and choose **Configure** to pick its metric, its color
   (Kounter's, Plasma's accent or your own) and its bars: per thread, per core or one for the
-  CPU, and whether memory, GPU and network show their second bar.
+  CPU, and whether to show the second bar: CPU temperature, swap, video memory or upload.
 - **Tray icons:** start **Kounter Tray Icons** from the launcher.
   `kounter-tray --only cpu,gpu` shows fewer icons.
 - Press `/` or `Ctrl+F` to find a process, or `Ctrl+1` through `Ctrl+8` to switch pages.

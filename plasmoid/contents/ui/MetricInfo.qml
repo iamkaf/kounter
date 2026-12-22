@@ -56,6 +56,11 @@ QtObject {
     // The color the panel view draws in now.
     readonly property color liveColor: alarm ? alarmColor : color
 
+    // CPU: the temperature, from 0 to 100 °C.
+    readonly property real cpuTempFraction: available ? (s.cpu_temp || 0) / 100 : 0
+    // Assumed while the collector is away, so the panel keeps its width.
+    readonly property bool hasCpuTemp: !available || s.cpu_temp !== undefined
+
     // GPU: share of video memory in use.
     readonly property real vramFraction: available && s.gpu_mem_total ? s.gpu_mem_used / s.gpu_mem_total : 0
     // Network: full is the fastest the collector has seen on this machine, so a full bar

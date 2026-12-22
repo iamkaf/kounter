@@ -25,7 +25,7 @@ FONTS = os.path.join(REPO, "crates/app/assets/fonts")
 # What the widgets show: a busy moment on a 24-thread machine.
 FAKE = r'''
         property var summary: ({
-            cpu: 63, cpu_threads: 24,
+            cpu: 63, cpu_threads: 24, cpu_temp: 68,
             mem_used: 37.1e9, mem_total: 64e9, swap_used: 0.35e9, swap_total: 8e9,
             gpu: 72, gpu_mem_used: 6.7e9, gpu_mem_total: 16e9, gpu_temp: 64, gpu_name: "GPU",
             net_down: 17.5e6, net_up: 1.1e6, net_peak_down: 24e6, net_peak_up: 4.2e6,
@@ -209,7 +209,7 @@ Window {
             Repeater {
                 id: captions
                 model: [
-                    ["CPU", "a bar per thread"],
+                    ["CPU", "a bar per thread, and temperature"],
                     ["Memory", "used and swap"],
                     ["GPU", "load and VRAM"],
                     ["Network", "down and up; full is your fastest"],

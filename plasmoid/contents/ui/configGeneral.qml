@@ -109,9 +109,8 @@ KCM.SimpleKCM {
             onActivated: page.cfg_cpuBars = currentValue
         }
         QQC2.CheckBox {
-            visible: page.cfg_metric !== "cpu"
-            Kirigami.FormData.label: i18n("Bars:")
-            text: ({ memory: i18n("Swap beside memory"), gpu: i18n("Video memory beside the load"), network: i18n("Upload beside download") })[page.cfg_metric] || ""
+            Kirigami.FormData.label: page.cfg_metric === "cpu" ? "" : i18n("Bars:")
+            text: ({ cpu: i18n("Temperature beside the load"), memory: i18n("Swap beside memory"), gpu: i18n("Video memory beside the load"), network: i18n("Upload beside download") })[page.cfg_metric] || ""
             checked: page.cfg_secondBar
             onToggled: page.cfg_secondBar = checked
         }

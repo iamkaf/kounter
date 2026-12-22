@@ -3,7 +3,7 @@ pragma ComponentBehavior: Bound
 // The widget on the panel, made to be read from across the room: on a horizontal panel it is
 // all bars the panel's height, solid blocks of color that read where lines and small numbers
 // don't.
-//   CPU: a bar per thread, filled to its load
+//   CPU: a bar per thread, filled to its load, and a narrow one for the temperature, 0 to 100 °C
 //   memory: a thick bar for RAM, and a narrow one for swap when there is swap
 //   GPU: a thick bar for load, and a lighter one for video memory
 //   network: a thick bar for download and a lighter one for upload, on a log scale
@@ -22,7 +22,7 @@ Item {
     property bool vertical: false
     // CPU: a bar per "threads", per "cores", or one for the "total".
     property string cpuBars: "threads"
-    // The second bar beside memory, GPU and network.
+    // The second bar: temperature, swap, video memory or upload.
     property bool secondBar: true
     readonly property bool perThreadBars: metric === "cpu" && cpuBars !== "total"
     // The panel's thickness, in pixels.
@@ -183,35 +183,31 @@ Item {
         readonly property real gap: Math.max(2, Math.round(h * 0.12))
         readonly property color track: Qt.alpha(Kirigami.Theme.textColor, 0.12)
         implicitHeight: h
-        implicitWidth: root.perThreadBars ? bars.implicitWidth : pair.implicitWidth
+        implicitWidth: strip.implicitWidth
 
-        ThreadBars {
-            id: bars
-            visible: root.perThreadBars
-            anchors.verticalCenter: parent.verticalCenter
-            // Per core once the collector has answered, per thread until then (or from a
-            // collector too old to say). Before the first reply, empty bars as many as the
-            // machine has threads.
-            // Without a reply, as many empty bars as the CPU had at the last one (or 4, if
-            // there never was one), so the panel doesn't reflow while the collector is away.
-            values: root.cpuBars === "cores" && root.collector.cores.length > 0 ? root.collector.cores
-                : root.collector.threads.length > 0 ? root.collector.threads
-                : new Array(root.info.s.cpu_threads || root.collector.knownThreads || 4).fill(0)
-            color: root.info.liveColor
-            track: Qt.alpha(Kirigami.Theme.textColor, 0.12)
-            barHeight: glance.h
-            barWidth: Math.max(2, Math.round(glance.h * 0.1))
-        }
-
-        // Memory, GPU and network: a thick bar and a second, lighter or narrower one. The
-        // whole CPU, as one bar: the thick bar alone.
+        // The main bar (or the CPU's bar per thread), then a second, lighter or narrower one.
         Row {
-            id: pair
-            visible: !root.perThreadBars
+            id: strip
             spacing: glance.gap
             height: glance.h
 
+            ThreadBars {
+                visible: root.perThreadBars
+                // Per core once the collector has answered, per thread until then (or from a
+                // collector too old to say). Before the first reply, empty bars as many as the
+                // machine has threads.
+                // Without a reply, as many empty bars as the CPU had at the last one (or 4, if
+                // there never was one), so the panel doesn't reflow while the collector is away.
+                values: root.cpuBars === "cores" && root.collector.cores.length > 0 ? root.collector.cores
+                    : root.collector.threads.length > 0 ? root.collector.threads
+                    : new Array(root.info.s.cpu_threads || root.collector.knownThreads || 4).fill(0)
+                color: root.info.liveColor
+                track: glance.track
+                barHeight: glance.h
+                barWidth: Math.max(2, Math.round(glance.h * 0.1))
+            }
             Meter {
+                visible: !root.perThreadBars
                 width: glance.thick
                 height: glance.h
                 color: glance.track
@@ -219,13 +215,13 @@ Item {
                 value: root.metric === "network" ? root.info.downFraction : root.info.fraction
             }
             Meter {
-                // Memory without swap has nothing to show here.
-                visible: root.metric !== "cpu" && root.secondBar && (root.metric !== "memory" || root.info.hasSwap)
-                width: root.metric === "memory" ? Math.max(3, Math.round(glance.thick / 2)) : glance.thick
+                // Nothing to show for memory without swap, or a CPU without a sensor.
+                visible: root.secondBar && (root.metric !== "memory" || root.info.hasSwap) && (root.metric !== "cpu" || root.info.hasCpuTemp)
+                width: root.metric === "memory" || root.metric === "cpu" ? Math.max(3, Math.round(glance.thick / 2)) : glance.thick
                 height: glance.h
                 color: glance.track
                 fill: Qt.alpha(root.info.liveColor, 0.55)
-                value: ({ memory: root.info.swapFraction, gpu: root.info.vramFraction, network: root.info.upFraction })[root.metric] || 0
+                value: ({ cpu: root.info.cpuTempFraction, memory: root.info.swapFraction, gpu: root.info.vramFraction, network: root.info.upFraction })[root.metric] || 0
             }
         }
     }

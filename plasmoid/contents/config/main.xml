@@ -24,7 +24,7 @@
     <entry name="cpuBars" type="String">
       <default>threads</default>
     </entry>
-    <!-- The second bar beside memory (swap), GPU (video memory) and network (upload). -->
+    <!-- The second bar beside CPU (temperature), memory (swap), GPU (video memory) and network (upload). -->
     <entry name="secondBar" type="Bool">
       <default>true</default>
     </entry>
