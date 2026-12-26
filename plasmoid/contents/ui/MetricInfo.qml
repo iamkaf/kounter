@@ -60,6 +60,8 @@ QtObject {
     readonly property real cpuTempFraction: available ? (s.cpu_temp || 0) / 100 : 0
     // Assumed while the collector is away, so the panel keeps its width.
     readonly property bool hasCpuTemp: !available || s.cpu_temp !== undefined
+    // The temperature bar keeps the metric's color until 90 °C, whatever the load.
+    readonly property color cpuTempColor: available && (s.cpu_temp || 0) >= 90 ? alarmColor : color
 
     // GPU: share of video memory in use.
     readonly property real vramFraction: available && s.gpu_mem_total ? s.gpu_mem_used / s.gpu_mem_total : 0

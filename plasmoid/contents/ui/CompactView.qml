@@ -3,7 +3,8 @@ pragma ComponentBehavior: Bound
 // The widget on the panel, made to be read from across the room: on a horizontal panel it is
 // all bars the panel's height, solid blocks of color that read where lines and small numbers
 // don't.
-//   CPU: a bar per thread, filled to its load, and a narrow one for the temperature, 0 to 100 °C
+//   CPU: a bar per thread, filled to its load, and a narrow one for the temperature, 0 to 100 °C,
+//   red only from 90 °C
 //   memory: a thick bar for RAM, and a narrow one for swap when there is swap
 //   GPU: a thick bar for load, and a lighter one for video memory
 //   network: a thick bar for download and a lighter one for upload, on a log scale
@@ -220,7 +221,7 @@ Item {
                 width: root.metric === "memory" || root.metric === "cpu" ? Math.max(3, Math.round(glance.thick / 2)) : glance.thick
                 height: glance.h
                 color: glance.track
-                fill: Qt.alpha(root.info.liveColor, 0.55)
+                fill: Qt.alpha(root.metric === "cpu" ? root.info.cpuTempColor : root.info.liveColor, 0.55)
                 value: ({ cpu: root.info.cpuTempFraction, memory: root.info.swapFraction, gpu: root.info.vramFraction, network: root.info.upFraction })[root.metric] || 0
             }
         }
