@@ -17,7 +17,7 @@
 %endif
 
 Name:           kounter
-Version:        0.8.0
+Version:        0.8.1
 Release:        1%{?dist}
 Summary:        A fast system monitor for KDE Plasma
 
@@ -98,6 +98,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/*.desktop
 %{_datadir}/plasma/plasmoids/io.github.iamkaf.kounter/
 
 %changelog
+* Sat Dec 26 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.8.1-1
+- Panel widget: the CPU temperature bar turns red only from 90 °C, not with the load.
+
 * Tue Dec 22 2026 Kaf <53307144+iamkaf@users.noreply.github.com> - 0.8.0-1
 - Panel widget: a narrow bar beside the CPU bars shows the temperature, 0 to 100 °C.
 
